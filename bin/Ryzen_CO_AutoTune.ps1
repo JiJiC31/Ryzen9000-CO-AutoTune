@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  Ryzen 9000 (Zen 5) Portable Single-CCD Interactive & CLI CO Auto-Tuner (v1.5.2)
+  Ryzen 9000 (Zen 5) Portable Single-CCD Interactive & CLI CO Auto-Tuner (v1.5.3)
   Architecture mirrors future Rust workspace:
     bin\RyzenCoCore.psm1     -> co-core (pure logic & data contracts, no globals/HW/GUI)
     bin\Ryzen_CO_AutoTune.ps1 -> host layer (storage, SMU adapter, Win32 platform, CLI/menu)
@@ -36,7 +36,7 @@ try {
     [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 } catch {}
 $OutputEncoding = [System.Text.Encoding]::UTF8
-$Host.UI.RawUI.WindowTitle = 'Ryzen 9000 CO 自动调优工具 (v1.5.2)'
+$Host.UI.RawUI.WindowTitle = 'Ryzen 9000 CO 自动调优工具 (v1.5.3)'
 
 # --- Load Pure Domain Core Module ---
 $coreModulePath = Join-Path $PSScriptRoot 'RyzenCoCore.psm1'
@@ -219,6 +219,7 @@ $script:DetectedMinFmaxMHz   = 0
 $script:DetectedMaxFmaxMHz   = 0
 $script:HwFingerprint        = $null
 $script:LastFmaxErrorWasClamp = $false
+$script:GlobalCtrlCIntercept = $false
 $script:MinCOBound           = $MinCO
 $script:MaxCOBound           = $MaxCO
 if ($script:MinCOBound -gt $script:MaxCOBound) {
@@ -365,11 +366,118 @@ function New-RunId {
     return ('{0}_{1}' -f (Get-Date -Format 'yyyyMMdd_HHmmss'), [Guid]::NewGuid().ToString('N').Substring(0, 8))
 }
 
+function New-ReturnMainException {
+    return [System.OperationCanceledException]::new('USER_RETURN_MAIN')
+}
+
+function New-ExitAppException {
+    return [System.OperationCanceledException]::new('USER_EXIT_APP')
+}
+
+function Test-IsReturnMainError {
+    param($Err)
+    $ex = if ($Err -is [System.Management.Automation.ErrorRecord]) { $Err.Exception } else { $Err }
+    return ($ex -is [System.OperationCanceledException] -and $ex.Message -eq 'USER_RETURN_MAIN')
+}
+
+function Test-IsExitAppError {
+    param($Err)
+    $ex = if ($Err -is [System.Management.Automation.ErrorRecord]) { $Err.Exception } else { $Err }
+    return ($ex -is [System.OperationCanceledException] -and $ex.Message -eq 'USER_EXIT_APP')
+}
+
+function Test-IsWideConsoleChar {
+    param([char]$Ch)
+    $code = [int]$Ch
+    return (
+        ($code -ge 0x1100 -and $code -le 0x115F) -or
+        ($code -ge 0x2E80 -and $code -le 0xA4CF) -or
+        ($code -ge 0xAC00 -and $code -le 0xD7A3) -or
+        ($code -ge 0xF900 -and $code -le 0xFAFF) -or
+        ($code -ge 0xFE10 -and $code -le 0xFE6F) -or
+        ($code -ge 0xFF00 -and $code -le 0xFF60) -or
+        ($code -ge 0xFFE0 -and $code -le 0xFFE6)
+    )
+}
+
+function Confirm-CtrlCAction {
+    param([bool]$IsMainMenu = $false)
+    Clear-PendingKeys
+    Write-Host ''
+    if ($IsMainMenu) {
+        Write-Host '  [退出确认] 当前已在主菜单，是否退出程序？(Y=退出 / N=留在这里): ' -NoNewline -ForegroundColor Yellow
+    } else {
+        Write-Host '  [中断确认] 是否取消当前操作并返回主菜单？(Y=返回主菜单 / N=继续): ' -NoNewline -ForegroundColor Yellow
+    }
+    while ($true) {
+        $ans = [Console]::ReadKey($true)
+        $ch = [char]::ToUpperInvariant($ans.KeyChar)
+        if ($ch -eq 'Y') {
+            Write-Host 'Y' -ForegroundColor Red
+            Clear-PendingKeys
+            return $true
+        } elseif ($ch -eq 'N') {
+            Write-Host 'N（继续）' -ForegroundColor Green
+            Clear-PendingKeys
+            return $false
+        }
+    }
+}
+
+function Test-CanUseRawConsoleInput {
+    if (-not $script:IsInteractiveConsole) { return $false }
+    try { return (-not [Console]::IsInputRedirected) } catch { return $false }
+}
+
 function Read-SafeLine {
-    param([string]$Prompt)
-    $val = Read-Host $Prompt
-    if ($null -eq $val) { return '' }
-    return $val.Trim()
+    param([string]$Prompt, [switch]$AtMainMenu)
+    if (-not (Test-CanUseRawConsoleInput)) {
+        $val = Read-Host $Prompt
+        if ($null -eq $val) { return '' }
+        return $val.Trim()
+    }
+    $displayPrompt = if ($Prompt -match '[:：]\s*$') { $Prompt } else { "${Prompt}: " }
+    $sb = New-Object System.Text.StringBuilder
+    Write-Host $displayPrompt -NoNewline
+    while ($true) {
+        $k = [Console]::ReadKey($true)
+        $isCtrlC = (($k.Key -eq [ConsoleKey]::C) -and (($k.Modifiers -band [ConsoleModifiers]::Control) -ne 0)) -or ($k.KeyChar -eq [char]3)
+        if ($isCtrlC) {
+            if (Confirm-CtrlCAction -IsMainMenu $AtMainMenu.IsPresent) {
+                if ($AtMainMenu.IsPresent) { throw (New-ExitAppException) }
+                throw (New-ReturnMainException)
+            }
+            Write-Host ($displayPrompt + $sb.ToString()) -NoNewline
+            continue
+        }
+        if ($k.Key -eq [ConsoleKey]::Enter) {
+            Write-Host ''
+            return $sb.ToString().Trim()
+        }
+        if ($k.Key -eq [ConsoleKey]::Backspace) {
+            if ($sb.Length -gt 0) {
+                $lastCh = $sb[$sb.Length - 1]
+                [void]$sb.Remove($sb.Length - 1, 1)
+                if (Test-IsWideConsoleChar $lastCh) { Write-Host "`b`b  `b`b" -NoNewline }
+                else { Write-Host "`b `b" -NoNewline }
+            }
+            continue
+        }
+        if ($k.KeyChar -ge 32 -and ($k.Modifiers -band [ConsoleModifiers]::Control) -eq 0 -and ($k.Modifiers -band [ConsoleModifiers]::Alt) -eq 0) {
+            [void]$sb.Append($k.KeyChar)
+            Write-Host $k.KeyChar -NoNewline
+        }
+    }
+}
+
+function Wait-ReturnPrompt {
+    param([string]$Prompt = '按回车返回主菜单')
+    try {
+        [void](Read-SafeLine $Prompt)
+    } catch {
+        if (Test-IsReturnMainError $_) { return }
+        throw
+    }
 }
 
 function Save-Profile {
@@ -1118,24 +1226,24 @@ function Get-SteadyMemConfig {
 
 # --- 6. Interactive Abort Guard ---
 function Set-CtrlCIntercept {
-    param([bool]$Enable)
-    if ($script:IsInteractiveConsole) {
-        try { [Console]::TreatControlCAsInput = $Enable } catch {}
-    }
+    param([bool]$Enable, [switch]$Force)
+    if (-not (Test-CanUseRawConsoleInput)) { return }
+    if (-not $Enable -and $script:GlobalCtrlCIntercept -and -not $Force) { return }
+    try { [Console]::TreatControlCAsInput = $Enable } catch {}
 }
 
 function Clear-PendingKeys {
-    if (-not $script:IsInteractiveConsole) { return }
+    if (-not (Test-CanUseRawConsoleInput)) { return }
     try { while ([Console]::KeyAvailable) { [void][Console]::ReadKey($true) } } catch {}
 }
 
 function Test-UserAbortRequested {
     param([string]$StageLabel)
-    if (-not $script:IsInteractiveConsole) { return $false }
+    if (-not (Test-CanUseRawConsoleInput)) { return $false }
     try {
         while ([Console]::KeyAvailable) {
             $k = [Console]::ReadKey($true)
-            $isCtrlC = ($k.Key -eq [ConsoleKey]::C) -and (($k.Modifiers -band [ConsoleModifiers]::Control) -ne 0)
+            $isCtrlC = (($k.Key -eq [ConsoleKey]::C) -and (($k.Modifiers -band [ConsoleModifiers]::Control) -ne 0)) -or ($k.KeyChar -eq [char]3)
             $isQ     = ($k.Key -eq [ConsoleKey]::Q) -and (($k.Modifiers -band ([ConsoleModifiers]::Control -bor [ConsoleModifiers]::Alt)) -eq 0)
             if ($isCtrlC -or $isQ) {
                 Clear-PendingKeys
@@ -2024,6 +2132,11 @@ try {
         exit 0
     }
 
+    if (Test-CanUseRawConsoleInput) {
+        $script:GlobalCtrlCIntercept = $true
+        Set-CtrlCIntercept $true
+    }
+
     while ($true) {
         Clear-Host
         $curFmax = $cpu.GetFMax()
@@ -2033,7 +2146,7 @@ try {
         $aidaTip = if ($script:AidaIsAutomationCapable) { $script:AidaProductLabel } else { "$($script:AidaProductLabel) [注意:可能不支持/SST自动烤机]" }
         $slotStr = ($script:CoreSlots -join ',')
         Write-Host '================================================================' -ForegroundColor Cyan
-        Write-Host '   Ryzen 9000 (Zen 5) CO 自动调优工具 (v1.5.2 · 单CCD动态适配)' -ForegroundColor Cyan
+        Write-Host '   Ryzen 9000 (Zen 5) CO 自动调优工具 (v1.5.3 · 单CCD动态适配)' -ForegroundColor Cyan
         Write-Host '================================================================' -ForegroundColor Cyan
         Write-Host ("  CPU 型号  : $($cpu.info.cpuName) ($($script:CoreCount) 核, 物理槽位 [$slotStr])")
         Write-Host ("  当前 Fmax : ${curFmax} MHz") -ForegroundColor Yellow
@@ -2052,7 +2165,13 @@ try {
         Write-Host '  [3] 自定义模式       （手动修改参数与方案等）'
         Write-Host '  [0] 退出'
         Write-Host '----------------------------------------------------------------'
-        $choice = Read-SafeLine '请选择 [0-3]'
+        try {
+            $choice = Read-SafeLine '请选择 [0-3]' -AtMainMenu
+        } catch {
+            if (Test-IsExitAppError $_) { break }
+            if (Test-IsReturnMainError $_) { continue }
+            throw
+        }
 
         switch ($choice) {
             '1' {
@@ -2127,13 +2246,14 @@ try {
                         Invoke-AutoTunePipeline -Cpu $cpu -InitCO ([int[]]$autoStartCO) -TargetMHz $tFreq -STest 'BKT' -SIters $ScreenIters -FMin $FinalMinutes -StepVal $Step
                     }
                 } catch {
+                    if (Test-IsReturnMainError $_) { continue }
                     Write-SyncLog ('MENU1_ERROR: ' + $_.Exception.Message) ([ConsoleColor]::Red)
                 } finally {
                     if ($fmaxChanged -and -not $fmaxCommitted) {
                         [void](Restore-FMaxToBefore -Cpu $cpu -BeforeMHz $origFmax)
                     }
                 }
-                [void](Read-Host "`n按回车返回主菜单")
+                Wait-ReturnPrompt "`n按回车返回主菜单"
             }
             '2' {
                 $origFmax = [uint32]$curFmax
@@ -2148,13 +2268,14 @@ try {
                     [void](Invoke-AutoVidAlign -Cpu $cpu -AlignBaseWorstCO $ao.BaseWorstCO -AlignParkCO $ao.ParkCO)
                     $fmaxCommitted = $true
                 } catch {
+                    if (Test-IsReturnMainError $_) { continue }
                     Write-SyncLog ('MENU2_ERROR: ' + $_.Exception.Message) ([ConsoleColor]::Red)
                 } finally {
                     if ($fmaxChanged -and -not $fmaxCommitted) {
                         [void](Restore-FMaxToBefore -Cpu $cpu -BeforeMHz $origFmax)
                     }
                 }
-                [void](Read-Host "`n按回车返回主菜单")
+                Wait-ReturnPrompt "`n按回车返回主菜单"
             }
             '3' {
                 while ($true) {
@@ -2166,7 +2287,7 @@ try {
                         $curCO   = Read-AllCO $cpu
                     } catch {
                         Write-SyncLog ('MENU3_READ_ERROR: ' + $_.Exception.Message) ([ConsoleColor]::Red)
-                        [void](Read-Host '按回车返回主菜单')
+                        Wait-ReturnPrompt '按回车返回主菜单'
                         break
                     }
                     Write-Host '================ 自定义模式（高级）================' -ForegroundColor Yellow
@@ -2180,7 +2301,12 @@ try {
                     Write-Host '  [6] 查看测试失败摘要 (log\crash_history.log)'
                     Write-Host '  [0] 返回主菜单'
                     Write-Host '---------------------------------------------------'
-                    $sub = Read-SafeLine '请选择 [0-6]'
+                    try {
+                        $sub = Read-SafeLine '请选择 [0-6]'
+                    } catch {
+                        if (Test-IsReturnMainError $_) { break }
+                        throw
+                    }
 
                     try {
                         switch ($sub) {
@@ -2214,7 +2340,7 @@ try {
                                     if ($go -eq 'Y') {
                                         $fmaxCommitted = $true
                                         Invoke-AutoTunePipeline -Cpu $cpu -InitCO $initCO -TargetMHz $tFreq -STest $sTest -SIters $sIters -FMin $fMin -StepVal $st
-                                        [void](Read-Host "`n流程结束，按回车继续")
+                                        Wait-ReturnPrompt "`n流程结束，按回车继续"
                                     }
                                 } finally {
                                     if ($fmaxChanged -and -not $fmaxCommitted) {
@@ -2232,7 +2358,7 @@ try {
                                     }
                                     [void](Set-AllCOVerified $cpu ([int[]]$sel.CO))
                                 }
-                                [void](Read-Host '按回车继续')
+                                Wait-ReturnPrompt '按回车继续'
                             }
                             '3' {
                                 $chosen = Select-ProfileInteractive -CurFmax $curFmax -CurCO $curCO
@@ -2240,7 +2366,7 @@ try {
                                     [void](Confirm-FmaxSync -Cpu $cpu -CurrentFmax $curFmax -SelectedFmax ([int]$chosen.FmaxMHz) -ApplyImmediately)
                                     [void](Set-AllCOVerified $cpu ([int[]]$chosen.CO))
                                 }
-                                [void](Read-Host '按回车继续')
+                                Wait-ReturnPrompt '按回车继续'
                             }
                             '4' {
                                 $inMin = Read-IntInRange "AIDA64 三项终测时长（分钟）[默认 $FinalMinutes, 范围 1~1440]" 1 1440 -AllowEmpty
@@ -2253,7 +2379,7 @@ try {
                                 [void][PowerKeepAwake]::SetThreadExecutionState([PowerKeepAwake]::ES_CONTINUOUS -bor [PowerKeepAwake]::ES_SYSTEM_REQUIRED)
                                 try { [void](Run-AidaFinal -Round 1 -FmaxMHz $curFmax -CO $curCO -DurationMin $m) }
                                 finally { [void][PowerKeepAwake]::SetThreadExecutionState([PowerKeepAwake]::ES_CONTINUOUS) }
-                                [void](Read-Host "`n测试结束，按回车继续")
+                                Wait-ReturnPrompt "`n测试结束，按回车继续"
                             }
                             '5' {
                                 if (Test-Path -LiteralPath $LogPath) { Get-Content -LiteralPath $LogPath -Tail 25 -Encoding UTF8 } else { Write-Host '暂无主日志。' }
@@ -2261,17 +2387,18 @@ try {
                                     Write-Host '--- 备用日志 (autotune_fallback.log) ---' -ForegroundColor Yellow
                                     Get-Content -LiteralPath $FallbackLog -Tail 10 -Encoding UTF8
                                 }
-                                [void](Read-Host "`n按回车继续")
+                                Wait-ReturnPrompt "`n按回车继续"
                             }
                             '6' {
                                 if (Test-Path -LiteralPath $CrashLogPath) { Get-Content -LiteralPath $CrashLogPath -Tail 30 -Encoding UTF8 } else { Write-Host '暂无测试失败记录。' }
-                                [void](Read-Host "`n按回车继续")
+                                Wait-ReturnPrompt "`n按回车继续"
                             }
                             '0' { break }
                         }
                     } catch {
+                        if (Test-IsReturnMainError $_) { break }
                         Write-SyncLog ('MENU3_ERROR: ' + $_.Exception.Message) ([ConsoleColor]::Red)
-                        [void](Read-Host "`n操作出错，按回车继续")
+                        Wait-ReturnPrompt "`n操作出错，按回车继续"
                     }
                     if ($sub -eq '0') { break }
                 }
@@ -2282,7 +2409,7 @@ try {
         if ($choice -eq '0') { break }
     }
 } finally {
-    Set-CtrlCIntercept $false
+    Set-CtrlCIntercept $false -Force
     [SteadyMemLoader]::Stop()
     if ($script:AidaLaunchedByTool) {
         Stop-Process -Name 'aida64' -Force -ErrorAction SilentlyContinue
