@@ -1,19 +1,9 @@
 ﻿<#
 .SYNOPSIS
-  Ryzen 9000 (Zen 5) Portable Interactive & CLI CO Auto-Tuner (v1.4)
-  Menu:
-    [1] 一键自动调优（自动对齐电压 -> BKT 4轮迭代探底 -> AIDA64 三项 30m 终测）
-    [2] 分核负压对齐电压（最差核 -20 基准，基于 SMU PowerTable VDDCR_VDD_VID 0.1mV 精度）
-    [3] 自定义模式（两步式纯数字 CO 选择 / 选测试项 / 加载 profile / 单跑终测 / 看日志）
-  Safety & Reliability (v1.4):
-    - Single-instance Mutex lock (prevents double-launch racing SMU & sentinel)
-    - Authoritative append-only journal (log\events_journal.jsonl) + auto-rebuild CSV (backup before overwrite)
-    - File-lock retry + fallback logging (Excel/WPS locking CSV never crashes tuning)
-    - Atomic sentinel (log\active_run.json) with GetTickCount64 uptime + optional EventLog 3-state freeze classification
-    - Dedicated ALIGN sentinel (probe states never pollute history_profiles.csv)
-    - Ctrl+C/Q Y/N guard across all 3 long-running stages + guaranteed finally CO restore in alignment
-    - Pre-test freeze risk warning (<= direction) + auto-deepen cap before known freeze CO
-    - Full schema validation (-50..0, 8 cores) + per-row CSV fault tolerance + UTF-8 BOM cross-device safety
+  Ryzen 9000 (Zen 5) Portable Single-CCD Interactive & CLI CO Auto-Tuner (v1.5)
+  Architecture mirrors future Rust workspace:
+    bin\RyzenCoCore.psm1     -> co-core (pure logic & data contracts, no globals/HW/GUI)
+    bin\Ryzen_CO_AutoTune.ps1 -> host layer (storage, SMU adapter, Win32 platform, CLI/menu)
 #>
 param(
     [switch]$NonInteractive,
@@ -21,12 +11,22 @@ param(
     [int]$TargetFreqMHz = 0,
     [ValidateSet('BKT','VT3','BBP','N63','SFTv4')]
     [string]$ScreenTest = 'BKT',
+    [ValidateRange(1, 200)]
     [int]$ScreenIters = 4,
+    [ValidateRange(1, 1440)]
     [int]$FinalMinutes = 30,
+    [ValidateRange(1, 20)]
     [int]$Step = 2,
+    [ValidateRange(-100, 0)]
     [int]$MinCO = -50,
+    [ValidateRange(-50, 0)]
     [int]$MaxCO = 0,
-    [int]$HeartbeatSec = 240
+    [ValidateRange(30, 3600)]
+    [int]$HeartbeatSec = 240,
+    [ValidateRange(-45, -5)]
+    [int]$ParkCO = -35,
+    [ValidateRange(-40, 0)]
+    [int]$BaseWorstCO = -20
 )
 
 $ErrorActionPreference = 'Continue'
@@ -36,34 +36,41 @@ try {
     [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 } catch {}
 $OutputEncoding = [System.Text.Encoding]::UTF8
-$Host.UI.RawUI.WindowTitle = 'Ryzen 9000 CO 自动调优工具 (v1.4)'
+$Host.UI.RawUI.WindowTitle = 'Ryzen 9000 CO 自动调优工具 (v1.5)'
+
+# --- Load Pure Domain Core Module ---
+$coreModulePath = Join-Path $PSScriptRoot 'RyzenCoCore.psm1'
+if (-not (Test-Path -LiteralPath $coreModulePath)) {
+    Write-Host "找不到核心模块: $coreModulePath" -ForegroundColor Red
+    if (-not $NonInteractive) { [void](Read-Host '按回车退出') }
+    exit 1
+}
+Import-Module -Name $coreModulePath -Force -DisableNameChecking -ErrorAction Stop
 
 # --- Portable Relative Paths ---
-$rootDir        = Split-Path -Parent $PSScriptRoot
-$profileDir     = Join-Path $rootDir 'profile'
-$logDir         = Join-Path $rootDir 'log'
-$ycLogDir       = Join-Path $logDir  'yc_runs'
-$crashDir       = Join-Path $logDir  'crashes'
-$toolsDir       = Join-Path $rootDir 'tools'
+$rootDir      = Split-Path -Parent $PSScriptRoot
+$profileDir   = Join-Path $rootDir 'profile'
+$logDir       = Join-Path $rootDir 'log'
+$ycLogDir     = Join-Path $logDir  'yc_runs'
+$crashDir     = Join-Path $logDir  'crashes'
+$toolsDir     = Join-Path $rootDir 'tools'
 
-$DllPath        = Join-Path $toolsDir   'SMUDebugTool\ZenStates-Core.dll'
-$YcExe          = Join-Path $toolsDir   'y-cruncher\y-cruncher.exe'
-$AidaExe        = Join-Path $toolsDir   'AIDA64\aida64.exe'
+$DllPath      = Join-Path $toolsDir   'SMUDebugTool\ZenStates-Core.dll'
+$YcExe        = Join-Path $toolsDir   'y-cruncher\y-cruncher.exe'
+$AidaExe      = Join-Path $toolsDir   'AIDA64\aida64.exe'
 
-$LogPath        = Join-Path $logDir     'autotune.log'
-$FallbackLog    = Join-Path $logDir     'autotune_fallback.log'
-$CrashLogPath   = Join-Path $logDir     'crash_history.log'
-$JournalPath    = Join-Path $logDir     'events_journal.jsonl'
-$ActiveRunPath  = Join-Path $logDir     'active_run.json'
-$HistCsv        = Join-Path $profileDir 'history_profiles.csv'
-$AlignedProfile = Join-Path $profileDir 'aligned_base.json'
-$BestScreenFile = Join-Path $profileDir 'best_screened.json'
+$LogPath      = Join-Path $logDir     'autotune.log'
+$FallbackLog  = Join-Path $logDir     'autotune_fallback.log'
+$CrashLogPath = Join-Path $logDir     'crash_history.log'
+$JournalPath  = Join-Path $logDir     'events_journal.jsonl'
+$ActiveRunPath= Join-Path $logDir     'active_run.json'
+$HistCsv      = Join-Path $profileDir 'history_profiles.csv'
 
 foreach ($d in @($profileDir, $logDir, $ycLogDir, $crashDir)) {
     New-Item -ItemType Directory -Path $d -Force | Out-Null
 }
 
-# --- Native Helpers (Anti-sleep, SteadyMemLoader, GetTickCount64) ---
+# --- Native Win32 Helpers (KeepAwake, GetTickCount64, GetSystemTimes CPU load, SteadyMemLoader) ---
 Add-Type -TypeDefinition @'
 using System;
 using System.Threading;
@@ -81,57 +88,138 @@ public static class NativeClock {
     public static extern ulong GetTickCount64();
 }
 
+public static class NativeCpuLoad {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct FILETIME { public uint Low; public uint High; }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetSystemTimes(out FILETIME idle, out FILETIME kernel, out FILETIME user);
+
+    private static ulong _prevIdle, _prevKernel, _prevUser;
+    private static bool _primed = false;
+
+    private static ulong ToU64(FILETIME ft) {
+        return (((ulong)ft.High) << 32) | ft.Low;
+    }
+
+    public static void Prime() {
+        FILETIME i, k, u;
+        if (GetSystemTimes(out i, out k, out u)) {
+            _prevIdle = ToU64(i);
+            _prevKernel = ToU64(k);
+            _prevUser = ToU64(u);
+            _primed = true;
+        }
+    }
+
+    // Returns -1.0 if unavailable/not primed; otherwise 0.0..100.0 (locale-independent, <0.1ms)
+    public static double SamplePercent() {
+        FILETIME i, k, u;
+        if (!GetSystemTimes(out i, out k, out u)) return -1.0;
+        ulong curI = ToU64(i), curK = ToU64(k), curU = ToU64(u);
+        if (!_primed) {
+            _prevIdle = curI; _prevKernel = curK; _prevUser = curU; _primed = true;
+            return -1.0;
+        }
+        ulong dI = curI - _prevIdle;
+        ulong dK = curK - _prevKernel;
+        ulong dU = curU - _prevUser;
+        _prevIdle = curI; _prevKernel = curK; _prevUser = curU;
+        ulong total = dK + dU;
+        if (total == 0) return -1.0;
+        double busy = (double)(total - (dI <= total ? dI : total));
+        return Math.Max(0.0, Math.Min(100.0, (busy / total) * 100.0));
+    }
+}
+
 public static class SteadyMemLoader {
+    private static readonly object _sync = new object();
     private static volatile bool _running = false;
     private static Thread[] _threads = null;
 
-    // Allocates ~5% RAM (~1.5 GB across 8 threads) and performs steady memory read/write
-    public static void Start(int threadCount, int mbPerThread) {
-        if (_running) return;
-        _running = true;
-        _threads = new Thread[threadCount];
-        for (int t = 0; t < threadCount; t++) {
-            int idx = t;
-            _threads[t] = new Thread(() => {
-                int len = mbPerThread * 256 * 1024;
-                int[] buf = new int[len];
-                for (int i = 0; i < len; i += 1024) buf[i] = i;
-                int step = 16;
-                long acc = 0;
-                while (_running) {
-                    for (int i = 0; i < len && _running; i += step) {
-                        acc += buf[i];
-                        buf[i] = (int)(acc ^ idx);
-                    }
+    public static bool Start(int threadCount, int mbPerThread) {
+        lock (_sync) {
+            if (_running || _threads != null) return true;
+            _running = true;
+            var started = new Thread[threadCount];
+            try {
+                for (int t = 0; t < threadCount; t++) {
+                    int idx = t;
+                    var th = new Thread(() => {
+                        try {
+                            int len = mbPerThread * 256 * 1024;
+                            int[] buf = new int[len];
+                            for (int i = 0; i < len; i += 1024) buf[i] = i;
+                            int step = 16;
+                            long acc = 0;
+                            while (_running) {
+                                for (int i = 0; i < len && _running; i += step) {
+                                    acc += buf[i];
+                                    buf[i] = (int)(acc ^ idx);
+                                }
+                            }
+                        } catch {}
+                    });
+                    th.IsBackground = true;
+                    th.Start();
+                    started[t] = th;
                 }
-            });
-            _threads[t].IsBackground = true;
-            _threads[t].Start();
+                _threads = started;
+                return true;
+            } catch {
+                _running = false;
+                foreach (var th in started) { if (th != null) { try { th.Join(1000); } catch {} } }
+                _threads = null;
+                return false;
+            }
         }
     }
 
     public static void Stop() {
-        _running = false;
-        if (_threads != null) {
-            foreach (var th in _threads) {
-                try { th.Join(1500); } catch {}
+        lock (_sync) {
+            _running = false;
+            if (_threads != null) {
+                bool allDone = true;
+                foreach (var th in _threads) {
+                    if (th != null) {
+                        try { if (!th.Join(2000)) allDone = false; } catch {}
+                    }
+                }
+                if (allDone) _threads = null;
             }
-            _threads = null;
         }
-        GC.Collect();
     }
 }
 '@ -ErrorAction SilentlyContinue
 
-Add-Type -AssemblyName UIAutomationClient -ErrorAction SilentlyContinue
-Add-Type -AssemblyName UIAutomationTypes -ErrorAction SilentlyContinue
+$script:UiaAvailable = $false
+try {
+    Add-Type -AssemblyName UIAutomationClient -ErrorAction Stop
+    Add-Type -AssemblyName UIAutomationTypes -ErrorAction Stop
+    $script:UiaAvailable = $true
+} catch {}
 
-# --- Global Runtime Flags ---
-$script:Utf8NoBom          = New-Object System.Text.UTF8Encoding($false)
-$script:Utf8Bom            = New-Object System.Text.UTF8Encoding($true)
-$script:EventLogAvailable  = $false
+# --- Runtime State ---
+$script:Utf8NoBom            = New-Object System.Text.UTF8Encoding($false)
+$script:Utf8Bom              = New-Object System.Text.UTF8Encoding($true)
+$script:EventLogAvailable    = $false
 $script:IsInteractiveConsole = (-not $NonInteractive) -and [string]::IsNullOrWhiteSpace($StartCO) -and ($TargetFreqMHz -le 0)
-$script:CsvSyncWarned      = $false
+$script:CsvSyncWarned        = $false
+$script:AidaLaunchedByTool   = $false
+$script:AidaIsAutomationCapable = $false
+$script:AidaProductLabel     = '未知'
+$script:JournalCache         = $null
+$script:JournalIdSet         = $null
+$script:CoreCount            = 0
+$script:CoreSlots            = @()
+$script:MinFmaxMHz           = 3000
+$script:MaxFmaxMHz           = 6500
+$script:MinCOBound           = $MinCO
+$script:MaxCOBound           = $MaxCO
+if ($script:MinCOBound -gt $script:MaxCOBound) {
+    $tmp = $script:MinCOBound; $script:MinCOBound = $script:MaxCOBound; $script:MaxCOBound = $tmp
+}
+
 try {
     $svc = Get-Service -Name 'EventLog' -ErrorAction SilentlyContinue
     if ($null -ne $svc -and $svc.Status -eq 'Running') {
@@ -139,47 +227,65 @@ try {
     }
 } catch {}
 
-# --- 1. Crash-Safe, Atomic, Lock-Tolerant File Helpers ---
-function Get-BytesWithOptionalBom([string]$path, [string]$content, [bool]$append) {
-    $isNew = (-not $append) -or (-not (Test-Path $path)) -or ((Get-Item $path -ErrorAction SilentlyContinue).Length -eq 0)
-    $rawBytes = $script:Utf8NoBom.GetBytes($content)
-    if ($isNew) {
-        $bom = $script:Utf8Bom.GetPreamble()
-        $combined = New-Object byte[] ($bom.Length + $rawBytes.Length)
-        [Array]::Copy($bom, 0, $combined, 0, $bom.Length)
-        [Array]::Copy($rawBytes, 0, $combined, $bom.Length, $rawBytes.Length)
-        return $combined
-    }
-    return $rawBytes
+# --- 1. Crash-Safe, Atomic, Lock-Tolerant Storage Layer ---
+function Test-IsAdministrator {
+    try {
+        $wp = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+        return $wp.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    } catch { return $false }
 }
 
-function Write-SyncFile([string]$path, [string]$content, [bool]$append = $false, [int]$retries = 3) {
-    for ($attempt = 1; $attempt -le $retries; $attempt++) {
+function Write-SyncFile {
+    param(
+        [string]$Path,
+        [string]$Content,
+        [bool]$Append = $false,
+        [bool]$AllowBom = $true,
+        [bool]$DurableFlush = $true,
+        [int]$Retries = 3
+    )
+    for ($attempt = 1; $attempt -le $Retries; $attempt++) {
         try {
-            $bytes = Get-BytesWithOptionalBom $path $content $append
-            $mode = if ($append) { [System.IO.FileMode]::Append } else { [System.IO.FileMode]::Create }
-            $fs = New-Object System.IO.FileStream(
-                $path, $mode, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite,
-                4096, [System.IO.FileOptions]::WriteThrough
-            )
+            $isNew = (-not $Append) -or (-not (Test-Path -LiteralPath $Path)) -or ((Get-Item -LiteralPath $Path -ErrorAction SilentlyContinue).Length -eq 0)
+            $rawBytes = $script:Utf8NoBom.GetBytes($Content)
+            $bytes = if ($AllowBom -and $isNew) {
+                $bom = $script:Utf8Bom.GetPreamble()
+                $combined = New-Object byte[] ($bom.Length + $rawBytes.Length)
+                [Array]::Copy($bom, 0, $combined, 0, $bom.Length)
+                [Array]::Copy($rawBytes, 0, $combined, $bom.Length, $rawBytes.Length)
+                $combined
+            } else {
+                $rawBytes
+            }
+            $mode = if ($Append) { [System.IO.FileMode]::Append } else { [System.IO.FileMode]::Create }
+            $opts = if ($DurableFlush) { [System.IO.FileOptions]::WriteThrough } else { [System.IO.FileOptions]::None }
+            $fs = New-Object System.IO.FileStream($Path, $mode, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite, 4096, $opts)
             try {
                 $fs.Write($bytes, 0, $bytes.Length)
-                $fs.Flush($true)
+                if ($DurableFlush) { $fs.Flush($true) } else { $fs.Flush() }
             } finally {
                 $fs.Dispose()
             }
             return $true
         } catch {
-            if ($attempt -lt $retries) { Start-Sleep -Milliseconds 200 }
+            if ($attempt -lt $Retries) { Start-Sleep -Milliseconds 200 }
         }
     }
     return $false
 }
 
-function Write-AtomicSyncFile([string]$path, [string]$content, [bool]$withBom = $true, [int]$retries = 3) {
-    $tmpPath = "$path.tmp"
-    $rawBytes = $script:Utf8NoBom.GetBytes($content)
-    $bytes = if ($withBom) {
+function Write-AtomicSyncFile {
+    param(
+        [string]$Path,
+        [string]$Content,
+        [bool]$WithBom = $false,
+        [bool]$DurableFlush = $true,
+        [int]$Retries = 3
+    )
+    $tmpPath = "$Path.tmp"
+    $swapBk  = "$Path.swapbak"
+    $rawBytes = $script:Utf8NoBom.GetBytes($Content)
+    $bytes = if ($WithBom) {
         $bom = $script:Utf8Bom.GetPreamble()
         $combined = New-Object byte[] ($bom.Length + $rawBytes.Length)
         [Array]::Copy($bom, 0, $combined, 0, $bom.Length)
@@ -188,86 +294,58 @@ function Write-AtomicSyncFile([string]$path, [string]$content, [bool]$withBom = 
     } else {
         $rawBytes
     }
-    for ($attempt = 1; $attempt -le $retries; $attempt++) {
+    for ($attempt = 1; $attempt -le $Retries; $attempt++) {
         try {
-            $fs = New-Object System.IO.FileStream(
-                $tmpPath, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None,
-                4096, [System.IO.FileOptions]::WriteThrough
-            )
+            $opts = if ($DurableFlush) { [System.IO.FileOptions]::WriteThrough } else { [System.IO.FileOptions]::None }
+            $fs = New-Object System.IO.FileStream($tmpPath, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None, 4096, $opts)
             try {
                 $fs.Write($bytes, 0, $bytes.Length)
-                $fs.Flush($true)
+                if ($DurableFlush) { $fs.Flush($true) } else { $fs.Flush() }
             } finally {
                 $fs.Dispose()
             }
-            if (Test-Path $path) {
-                $swapBk = "$path.swapbak"
-                if (Test-Path $swapBk) { Remove-Item $swapBk -Force -ErrorAction SilentlyContinue }
-                [System.IO.File]::Replace($tmpPath, $path, $swapBk)
-                Remove-Item $swapBk -Force -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $Path) {
+                if (Test-Path -LiteralPath $swapBk) { Remove-Item -LiteralPath $swapBk -Force -ErrorAction SilentlyContinue }
+                [System.IO.File]::Replace($tmpPath, $Path, $swapBk)
+                Remove-Item -LiteralPath $swapBk -Force -ErrorAction SilentlyContinue
             } else {
-                [System.IO.File]::Move($tmpPath, $path)
+                [System.IO.File]::Move($tmpPath, $Path)
             }
             return $true
         } catch {
-            if ($attempt -lt $retries) { Start-Sleep -Milliseconds 200 }
+            if (Test-Path -LiteralPath $tmpPath) { Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue }
+            if (Test-Path -LiteralPath $swapBk)  { Remove-Item -LiteralPath $swapBk -Force -ErrorAction SilentlyContinue }
+            if ($attempt -lt $Retries) { Start-Sleep -Milliseconds 200 }
         }
     }
     return $false
 }
 
-function Write-SyncLog([string]$msg, [ConsoleColor]$color = [ConsoleColor]::Gray) {
-    $line = '[{0}] {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $msg
-    Write-Host $line -ForegroundColor $color
-    $ok = Write-SyncFile -path $LogPath -content ($line + "`r`n") -append $true
+function Write-SyncLog {
+    param(
+        [string]$Msg,
+        [ConsoleColor]$Color = [ConsoleColor]::Gray,
+        [bool]$DurableFlush = $true
+    )
+    $line = '[{0}] {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Msg
+    Write-Host $line -ForegroundColor $Color
+    $ok = Write-SyncFile -Path $LogPath -Content ($line + "`r`n") -Append $true -AllowBom $false -DurableFlush $DurableFlush
     if (-not $ok) {
-        [void](Write-SyncFile -path $FallbackLog -content ($line + "`r`n") -append $true)
+        [void](Write-SyncFile -Path $FallbackLog -Content ($line + "`r`n") -Append $true -AllowBom $false -DurableFlush $false)
     }
 }
 
-function Write-CrashLog([string]$msg, [string]$runId = '') {
-    if ($runId -and (Test-Path $CrashLogPath)) {
+function Write-CrashLog {
+    param([string]$Msg, [string]$RunId = '')
+    if ($RunId -and (Test-Path -LiteralPath $CrashLogPath)) {
         try {
-            $existing = Get-Content -Path $CrashLogPath -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
-            if ($existing -and $existing.Contains($runId)) { return }
+            $existing = Get-Content -LiteralPath $CrashLogPath -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
+            if ($existing -and $existing.Contains("[run_id=$RunId]")) { return }
         } catch {}
     }
-    $tag = if ($runId) { " [run_id=$runId]" } else { '' }
-    $line = '[{0}]{1} {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $tag, $msg
-    [void](Write-SyncFile -path $CrashLogPath -content ($line + "`r`n") -append $true)
-}
-
-function Sanitize-CsvText([string]$s) {
-    if ($null -eq $s) { return '' }
-    return (($s -replace '[\r\n"]+', ' ') -replace ',', ';').Trim()
-}
-
-function Test-ValidCO($co) {
-    if ($null -eq $co) { return $false }
-    if ($co.Count -ne 8) { return $false }
-    for ($i = 0; $i -lt 8; $i++) {
-        $v = 0
-        if (-not [int]::TryParse([string]$co[$i], [ref]$v)) { return $false }
-        if ($v -lt $MinCO -or $v -gt $MaxCO) { return $false }
-    }
-    return $true
-}
-
-function Format-CO([int[]]$arr) {
-    $parts = for ($i = 0; $i -lt 8; $i++) { 'C{0}:{1}' -f $i, $arr[$i] }
-    return ($parts -join ' ')
-}
-
-function Get-RelSignature([int[]]$co) {
-    $c0 = $co[0]
-    $diffs = for ($i = 0; $i -lt 8; $i++) { $co[$i] - $c0 }
-    return ($diffs -join ',')
-}
-
-function Get-COSum([int[]]$co) {
-    $s = 0
-    foreach ($v in $co) { $s += $v }
-    return $s
+    $tag = if ($RunId) { " [run_id=$RunId]" } else { '' }
+    $line = '[{0}]{1} {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $tag, $Msg
+    [void](Write-SyncFile -Path $CrashLogPath -Content ($line + "`r`n") -Append $true -AllowBom $true -DurableFlush $true)
 }
 
 function Get-UptimeSeconds {
@@ -275,139 +353,209 @@ function Get-UptimeSeconds {
 }
 
 function Get-BootTimeUtc {
-    $upSec = Get-UptimeSeconds
-    return ([datetime]::UtcNow.AddSeconds(-$upSec))
+    return ([datetime]::UtcNow.AddSeconds(-(Get-UptimeSeconds)))
 }
 
 function New-RunId {
-    $hex = [Guid]::NewGuid().ToString('N').Substring(0, 8)
-    return ('{0}_{1}' -f (Get-Date -Format 'yyyyMMdd_HHmmss'), $hex)
+    return ('{0}_{1}' -f (Get-Date -Format 'yyyyMMdd_HHmmss'), [Guid]::NewGuid().ToString('N').Substring(0, 8))
 }
 
-function Save-Profile([string]$fileName, [int]$fmaxMHz, [int[]]$co, [string]$note) {
+function Read-SafeLine {
+    param([string]$Prompt)
+    $val = Read-Host $Prompt
+    if ($null -eq $val) { return '' }
+    return $val.Trim()
+}
+
+function Save-Profile {
+    param([string]$FileName, [int]$FmaxMHz, [int[]]$CO, [string]$Note)
     $obj = [ordered]@{
-        timestamp = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
-        fmax_mhz  = $fmaxMHz
-        co        = $co
-        co_text   = (Format-CO $co)
-        note      = $note
+        schema_version = (Get-CoreSchemaVersion)
+        timestamp      = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
+        fmax_mhz       = $FmaxMHz
+        core_count     = $CO.Count
+        co             = $CO
+        co_text        = (Format-CO $CO)
+        note           = $Note
     }
     $json = $obj | ConvertTo-Json -Depth 3
-    $ok = Write-AtomicSyncFile -path (Join-Path $profileDir $fileName) -content ($json + "`r`n") -withBom $true
+    $ok = Write-AtomicSyncFile -Path (Join-Path $profileDir $FileName) -Content ($json + "`r`n") -WithBom $false -DurableFlush $true
     if (-not $ok) {
-        Write-SyncLog ("PROFILE_WARN: 写入 profile\$fileName 失败（可能被其他程序占用），跳过不影响主流程。") ([ConsoleColor]::Yellow)
+        Write-SyncLog "PROFILE_WARN: 写入 profile\$FileName 失败（可能被占用），跳过不影响主流程。" ([ConsoleColor]::Yellow)
     }
 }
 
-# --- 2. Authoritative Append-Only Journal (events_journal.jsonl) + CSV View Sync ---
+# --- 2. Authoritative Append-Only Journal (NO BOM, schema_version=1, in-memory cache) ---
+function Invalidate-JournalCache {
+    $script:JournalCache = $null
+    $script:JournalIdSet = $null
+}
+
 function Read-JournalRecords {
-    $list = @()
-    if (-not (Test-Path $JournalPath)) { return $list }
-    try {
-        $lines = Get-Content -Path $JournalPath -Encoding UTF8 -ErrorAction Stop
-        foreach ($ln in $lines) {
-            if ([string]::IsNullOrWhiteSpace($ln)) { continue }
-            try {
-                $obj = $ln | ConvertFrom-Json
-                if ($null -ne $obj -and (Test-ValidCO $obj.co)) {
-                    $list += [pscustomobject]@{
-                        event_id  = [string]$obj.event_id
-                        timestamp = [string]$obj.timestamp
-                        status    = [string]$obj.status
-                        fmax_mhz  = [int]$obj.fmax_mhz
-                        co        = [int[]]@($obj.co | ForEach-Object { [int]$_ })
-                        note      = [string]$obj.note
-                    }
-                }
-            } catch {}
-        }
-    } catch {}
-    return $list
+    if ($null -ne $script:JournalCache) { return $script:JournalCache }
+    $list = New-Object System.Collections.Generic.List[object]
+    $seenIds = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+
+    if (Test-Path -LiteralPath $JournalPath) {
+        try {
+            $lines = Get-Content -LiteralPath $JournalPath -Encoding UTF8 -ErrorAction Stop
+            foreach ($ln in $lines) {
+                $clean = $ln.TrimStart([char]0xFEFF)
+                if ([string]::IsNullOrWhiteSpace($clean)) { continue }
+                try {
+                    $obj = $clean | ConvertFrom-Json
+                    if ($null -eq $obj -or -not (Test-StructuralCO -CO $obj.co)) { continue }
+                    $eidProp = $obj.PSObject.Properties['event_id']
+                    $eid = if ($null -ne $eidProp -and $null -ne $eidProp.Value) { [string]$eidProp.Value } else { '' }
+                    if ($eid -and -not $seenIds.Add($eid)) { continue }
+                    $tsProp = $obj.PSObject.Properties['timestamp']
+                    $stProp = $obj.PSObject.Properties['status']
+                    $fmProp = $obj.PSObject.Properties['fmax_mhz']
+                    $ntProp = $obj.PSObject.Properties['note']
+                    $list.Add([pscustomobject]@{
+                        event_id  = $eid
+                        timestamp = if ($null -ne $tsProp) { [string]$tsProp.Value } else { '' }
+                        status    = if ($null -ne $stProp) { [string]$stProp.Value } else { '' }
+                        fmax_mhz  = if ($null -ne $fmProp) { [int]$fmProp.Value } else { 0 }
+                        co        = (ConvertTo-IntArray $obj.co)
+                        note      = if ($null -ne $ntProp) { [string]$ntProp.Value } else { '' }
+                    })
+                } catch {}
+            }
+        } catch {}
+    }
+
+    $script:JournalCache = $list.ToArray()
+    $script:JournalIdSet = $seenIds
+    return $script:JournalCache
 }
 
 function Import-LegacyCsvToJournalIfNeeded {
-    if ((Test-Path $JournalPath) -or (-not (Test-Path $HistCsv))) { return }
+    $needImport = (-not (Test-Path -LiteralPath $JournalPath)) -or ((Get-Item -LiteralPath $JournalPath -ErrorAction SilentlyContinue).Length -eq 0)
+    if (-not $needImport -or -not (Test-Path -LiteralPath $HistCsv)) { return }
     try {
-        $rows = @(Import-Csv -Path $HistCsv -Encoding UTF8 -ErrorAction Stop)
+        $rows = @(Import-Csv -LiteralPath $HistCsv -Encoding UTF8 -ErrorAction Stop)
         $sb = New-Object System.Text.StringBuilder
         $idx = 0
         foreach ($r in $rows) {
             $idx++
-            try {
-                $coArr = @([int]$r.C0,[int]$r.C1,[int]$r.C2,[int]$r.C3,[int]$r.C4,[int]$r.C5,[int]$r.C6,[int]$r.C7)
-                if (-not (Test-ValidCO $coArr)) { continue }
-                $rec = [ordered]@{
-                    event_id  = "legacy_$idx"
-                    timestamp = [string]$r.Timestamp
-                    status    = [string]$r.Status
-                    fmax_mhz  = [int]$r.Fmax_MHz
-                    co        = $coArr
-                    note      = (Sanitize-CsvText ([string]$r.Note))
+            if ([string]::IsNullOrWhiteSpace([string]$r.Status)) { continue }
+            $fm = 0
+            if (-not [int]::TryParse([string]$r.Fmax_MHz, [ref]$fm) -or $fm -le 0) { continue }
+            # Read contiguous non-empty C0..C15 columns strictly (never coerce $null -> 0!)
+            $coList = New-Object System.Collections.Generic.List[int]
+            $badRow = $false
+            for ($c = 0; $c -lt 16; $c++) {
+                $prop = $r.PSObject.Properties["C$c"]
+                if ($null -eq $prop) { break }
+                $rawVal = $prop.Value
+                if ([string]::IsNullOrWhiteSpace([string]$rawVal)) {
+                    $badRow = $true; break
                 }
-                [void]$sb.AppendLine(($rec | ConvertTo-Json -Compress))
-            } catch {}
+                $iv = 0
+                if (-not (Test-StrictIntValue ([string]$rawVal).Trim() ([ref]$iv))) {
+                    $badRow = $true; break
+                }
+                [void]$coList.Add($iv)
+            }
+            if ($badRow -or $coList.Count -eq 0) { continue }
+            $coArr = [int[]]$coList.ToArray()
+            if (-not (Test-StructuralCO -CO $coArr)) { continue }
+            $rec = [ordered]@{
+                schema_version = (Get-CoreSchemaVersion)
+                event_id       = "legacy_$idx"
+                timestamp      = [string]$r.Timestamp
+                status         = [string]$r.Status
+                fmax_mhz       = $fm
+                core_count     = $coArr.Count
+                co             = $coArr
+                note           = (Sanitize-CsvText ([string]$r.Note))
+            }
+            [void]$sb.AppendLine(($rec | ConvertTo-Json -Compress))
         }
         if ($sb.Length -gt 0) {
-            [void](Write-AtomicSyncFile -path $JournalPath -content $sb.ToString() -withBom $false)
+            [void](Write-AtomicSyncFile -Path $JournalPath -Content $sb.ToString() -WithBom $false -DurableFlush $true)
+            Invalidate-JournalCache
         }
     } catch {}
 }
 
 function Sync-HistoryCsvFromJournal {
+    param([switch]$Force)
     $records = @(Read-JournalRecords)
     if ($records.Count -eq 0) { return }
 
-    # Always overwrite CSV cleanly from authoritative journal (external edits are untrusted and discarded)
-    $sb = New-Object System.Text.StringBuilder
-    [void]$sb.AppendLine('Timestamp,Status,Fmax_MHz,C0,C1,C2,C3,C4,C5,C6,C7,Note')
+    # Dynamic core column count matching max core count in records (or current CPU)
+    $colCount = [Math]::Max($script:CoreCount, 1)
     foreach ($rec in $records) {
+        if ($rec.co.Count -gt $colCount) { $colCount = $rec.co.Count }
+    }
+    $headers = @('Timestamp','Status','Fmax_MHz') + (0..($colCount - 1) | ForEach-Object { "C$_" }) + @('Note')
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.AppendLine(($headers -join ','))
+    foreach ($rec in $records) {
+        $coCells = for ($i = 0; $i -lt $colCount; $i++) {
+            if ($i -lt $rec.co.Count) { [string]$rec.co[$i] } else { '' }
+        }
         $noteSafe = Sanitize-CsvText $rec.note
-        [void]$sb.AppendLine(('{0},{1},{2},{3},{4}' -f $rec.timestamp, $rec.status, $rec.fmax_mhz, ($rec.co -join ','), $noteSafe))
+        [void]$sb.AppendLine(('{0},{1},{2},{3},{4}' -f $rec.timestamp, $rec.status, $rec.fmax_mhz, ($coCells -join ','), $noteSafe))
+    }
+    $desired = $sb.ToString()
+
+    # Skip unnecessary SSD rewrite at startup if CSV already matches byte-for-byte
+    if (-not $Force -and (Test-Path -LiteralPath $HistCsv)) {
+        try {
+            $existing = [System.IO.File]::ReadAllText($HistCsv, $script:Utf8Bom)
+            if ($existing -ceq $desired) { return }
+        } catch {}
     }
 
-    $ok = Write-AtomicSyncFile -path $HistCsv -content $sb.ToString() -withBom $true
+    $ok = Write-AtomicSyncFile -Path $HistCsv -Content $desired -WithBom $true -DurableFlush $true
     if ($ok) {
         $script:CsvSyncWarned = $false
     } else {
         if (-not $script:CsvSyncWarned) {
-            Write-SyncLog 'CSV_LOCKED: profile\history_profiles.csv 正被其他程序（如 Excel/WPS）占用，新记录已写入权威账本，关闭后将直接完全覆盖。' ([ConsoleColor]::Yellow)
+            Write-SyncLog 'CSV_LOCKED: profile\history_profiles.csv 正被 Excel/WPS 占用，新记录已写入权威账本，关闭后将直接完全覆盖。' ([ConsoleColor]::Yellow)
             $script:CsvSyncWarned = $true
         }
     }
 }
 
-function Append-ProfileHistory([int]$fmaxMHz, [int[]]$co, [string]$status, [string]$note, [string]$eventId = '') {
-    if (-not (Test-ValidCO $co)) {
-        Write-SyncLog ('HISTORY_SKIP_INVALID_CO: 拒绝写入非法 CO ' + ($co -join ',')) ([ConsoleColor]::Red)
+function Append-ProfileHistory {
+    param([int]$FmaxMHz, [int[]]$CO, [string]$Status, [string]$Note, [string]$EventId = '')
+    if (-not (Test-StructuralCO -CO $CO)) {
+        Write-SyncLog ('HISTORY_SKIP_INVALID_CO: 拒绝写入非法 CO ' + ($CO -join ',')) ([ConsoleColor]::Red)
         return
     }
-    if (-not $eventId) { $eventId = New-RunId }
-
-    # Idempotency check against authoritative journal
-    if (Test-Path $JournalPath) {
-        try {
-            $jRaw = Get-Content -Path $JournalPath -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
-            if ($jRaw -and $jRaw.Contains('"event_id":"' + $eventId + '"')) {
-                Sync-HistoryCsvFromJournal
-                return
-            }
-        } catch {}
+    if (-not $EventId) { $EventId = New-RunId }
+    [void](Read-JournalRecords)
+    if ($null -ne $script:JournalIdSet -and $script:JournalIdSet.Contains($EventId)) {
+        Sync-HistoryCsvFromJournal
+        return
     }
-
     $rec = [ordered]@{
-        event_id  = $eventId
-        timestamp = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
-        status    = $status
-        fmax_mhz  = $fmaxMHz
-        co        = [int[]]$co
-        note      = (Sanitize-CsvText $note)
+        schema_version = (Get-CoreSchemaVersion)
+        event_id       = $EventId
+        timestamp      = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
+        status         = $Status
+        fmax_mhz       = $FmaxMHz
+        core_count     = $CO.Count
+        co             = (ConvertTo-IntArray $CO)
+        note           = (Sanitize-CsvText $Note)
     }
     $line = ($rec | ConvertTo-Json -Compress) + "`r`n"
-    $ok = Write-SyncFile -path $JournalPath -content $line -append $true
-    if (-not $ok) {
-        [void](Write-SyncFile -path $FallbackLog -content ("JOURNAL_WRITE_FAIL " + $line) -append $true)
+    $ok = Write-SyncFile -Path $JournalPath -Content $line -Append $true -AllowBom $false -DurableFlush $true
+    if ($ok) {
+        Invalidate-JournalCache
+    } else {
+        [void](Write-SyncFile -Path $FallbackLog -Content ("JOURNAL_WRITE_FAIL " + $line) -Append $true -AllowBom $false -DurableFlush $false)
     }
     Sync-HistoryCsvFromJournal
+}
+
+function Get-AllHistoryRecords {
+    Import-LegacyCsvToJournalIfNeeded
+    return @(Read-JournalRecords)
 }
 
 # --- 3. Sentinel File (log\active_run.json) & Crash Recovery ---
@@ -422,17 +570,20 @@ function Set-ActiveRun {
         [string]$YcLog = '',
         [int[]]$OrigCO = $null,
         [int]$ParkCO = 0,
-        [int]$ProbeCore = -1
+        [int]$ProbeCore = -1,
+        [bool]$DurableFlush = $true
     )
     $nowUtc = [datetime]::UtcNow
     $obj = [ordered]@{
+        schema_version   = (Get-CoreSchemaVersion)
         run_id           = $RunId
         stage            = $Stage
         test_name        = $TestName
         fmax_mhz         = $FmaxMHz
-        co               = [int[]]$CO
+        core_count       = $CO.Count
+        co               = (ConvertTo-IntArray $CO)
         sig              = (Get-RelSignature $CO)
-        orig_co          = if ($null -ne $OrigCO) { [int[]]$OrigCO } else { $null }
+        orig_co          = if ($null -ne $OrigCO) { (ConvertTo-IntArray $OrigCO) } else { $null }
         park_co          = $ParkCO
         probe_core       = $ProbeCore
         round            = $Round
@@ -444,51 +595,33 @@ function Set-ActiveRun {
         yc_log           = $YcLog
         eventlog_ok      = $script:EventLogAvailable
     }
-    $json = $obj | ConvertTo-Json -Depth 4
-    [void](Write-AtomicSyncFile -path $ActiveRunPath -content ($json + "`r`n") -withBom $false)
+    [void](Write-AtomicSyncFile -Path $ActiveRunPath -Content (($obj | ConvertTo-Json -Depth 4) + "`r`n") -WithBom $false -DurableFlush $DurableFlush)
 }
 
-function Clear-ActiveRun([string]$RunId = '') {
-    if (-not (Test-Path $ActiveRunPath)) { return }
+function Clear-ActiveRun {
+    param([string]$RunId = '')
+    if (-not (Test-Path -LiteralPath $ActiveRunPath)) { return }
     try {
         if ($RunId) {
-            $d = Get-Content -Path $ActiveRunPath -Raw -Encoding UTF8 -ErrorAction SilentlyContinue | ConvertFrom-Json
+            $d = Get-Content -LiteralPath $ActiveRunPath -Raw -Encoding UTF8 -ErrorAction SilentlyContinue | ConvertFrom-Json
             if ($d -and $d.run_id -and $d.run_id -ne $RunId) { return }
         }
-        Remove-Item -Path $ActiveRunPath -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $ActiveRunPath -Force -ErrorAction SilentlyContinue
     } catch {}
 }
 
-function Test-RebootBetweenSentinel($s) {
-    $nowUtc = [datetime]::UtcNow
-    $curUptime = Get-UptimeSeconds
-    $curBootUtc = Get-BootTimeUtc
-    try {
-        $startUtc = [datetime]::Parse([string]$s.start_time_utc).ToUniversalTime()
-        $savedBootUtc = [datetime]::Parse([string]$s.boot_time_utc).ToUniversalTime()
-        # Immune to DST/NTP drift and catches fast crash+reboot right after boot
-        $wallElapsed = ($nowUtc - $startUtc).TotalSeconds
-        if (($curUptime + 15) -lt $wallElapsed) { return $true }
-        if ([Math]::Abs(($curBootUtc - $savedBootUtc).TotalSeconds) -gt 60) { return $true }
-    } catch {}
-    return $false
-}
-
-function Get-RebootEvidence([datetime]$startUtc) {
+function Get-RebootEvidence {
+    param([datetime]$StartUtc)
     $ev = [ordered]@{ HasKP41 = $false; HasBugCheck = $false; HasCleanShutdown = $false; EventTime = '' }
     if (-not $script:EventLogAvailable) { return [pscustomobject]$ev }
     try {
-        $events = Get-WinEvent -FilterHashtable @{ LogName='System'; StartTime=$startUtc.ToLocalTime() } -ErrorAction SilentlyContinue |
-            Where-Object {
-                ($_.ProviderName -eq 'Microsoft-Windows-Kernel-Power' -and $_.Id -eq 41) -or
-                ($_.ProviderName -eq 'Microsoft-Windows-WER-SystemErrorReporting' -and $_.Id -eq 1001) -or
-                ($_.ProviderName -eq 'User32' -and $_.Id -eq 1074) -or
-                ($_.ProviderName -eq 'EventLog' -and $_.Id -eq 6006)
-            } | Sort-Object TimeCreated
+        # Server-side ID filtering avoids pulling thousands of unrelated System events
+        $events = @(Get-WinEvent -FilterHashtable @{ LogName='System'; Id=@(41, 1001, 1074, 6006); StartTime=$StartUtc.ToLocalTime() } -ErrorAction SilentlyContinue |
+            Sort-Object TimeCreated)
         foreach ($e in $events) {
             if ($e.ProviderName -eq 'Microsoft-Windows-Kernel-Power' -and $e.Id -eq 41) {
                 $ev.HasKP41 = $true; $ev.EventTime = $e.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss')
-            } elseif ($e.Id -eq 1001) {
+            } elseif ($e.ProviderName -eq 'Microsoft-Windows-WER-SystemErrorReporting' -and $e.Id -eq 1001) {
                 $ev.HasBugCheck = $true; if (-not $ev.EventTime) { $ev.EventTime = $e.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss') }
             } elseif ($e.Id -in 1074, 6006) {
                 $ev.HasCleanShutdown = $true; if (-not $ev.EventTime) { $ev.EventTime = $e.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss') }
@@ -498,35 +631,46 @@ function Get-RebootEvidence([datetime]$startUtc) {
     return [pscustomobject]$ev
 }
 
-function Resolve-PendingSentinels {
-    # Clean stale .tmp files in log\
-    Get-ChildItem -Path $logDir -Filter '*.tmp' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+function Move-ToCorruptArchive {
+    param([string]$SrcPath)
+    $suffix = '{0}_{1}' -f (Get-Date -Format 'yyyyMMdd_HHmmss'), [Guid]::NewGuid().ToString('N').Substring(0, 6)
+    $dstPath = Join-Path $crashDir "corrupt_${suffix}.json"
+    try {
+        [System.IO.File]::Move($SrcPath, $dstPath)
+        Write-SyncLog "SENTINEL_CORRUPT: 检测到损坏的哨兵文件，已归档至 $dstPath（未写入脏记录）" ([ConsoleColor]::Yellow)
+        Write-CrashLog "CORRUPT_SENTINEL archived to $dstPath"
+    } catch {
+        Remove-Item -LiteralPath $SrcPath -Force -ErrorAction SilentlyContinue
+        Write-SyncLog "SENTINEL_CORRUPT: 损坏哨兵文件已清理（归档失败）" ([ConsoleColor]::Yellow)
+    }
+}
 
-    $toProcess = @()
-    if (Test-Path $ActiveRunPath) {
+function Resolve-PendingSentinels {
+    Get-ChildItem -LiteralPath $logDir -Filter '*.tmp' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+    Get-ChildItem -LiteralPath $logDir -Filter '*.swapbak' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+
+    if (Test-Path -LiteralPath $ActiveRunPath) {
         try {
-            $raw = Get-Content -Path $ActiveRunPath -Raw -Encoding UTF8 -ErrorAction Stop
-            $parsed = $raw | ConvertFrom-Json
-            if ($null -eq $parsed -or [string]::IsNullOrWhiteSpace($parsed.run_id)) { throw 'Missing run_id' }
+            $raw = Get-Content -LiteralPath $ActiveRunPath -Raw -Encoding UTF8 -ErrorAction Stop
+            $parsed = $raw.TrimStart([char]0xFEFF) | ConvertFrom-Json
+            if ($null -eq $parsed -or [string]::IsNullOrWhiteSpace([string]$parsed.run_id)) { throw 'Missing run_id' }
             $pendingPath = Join-Path $crashDir ("pending_{0}.json" -f $parsed.run_id)
-            if (Test-Path $pendingPath) { Remove-Item $pendingPath -Force -ErrorAction SilentlyContinue }
+            if (Test-Path -LiteralPath $pendingPath) { Remove-Item -LiteralPath $pendingPath -Force -ErrorAction SilentlyContinue }
             [System.IO.File]::Move($ActiveRunPath, $pendingPath)
         } catch {
-            $badPath = Join-Path $crashDir ('corrupt_{0}.json' -f (Get-Date -Format 'yyyyMMdd_HHmmss'))
-            try { [System.IO.File]::Move($ActiveRunPath, $badPath) } catch { Remove-Item $ActiveRunPath -Force -ErrorAction SilentlyContinue }
-            Write-SyncLog ("SENTINEL_CORRUPT: 检测到损坏的哨兵文件，已归档至 $badPath（未写入脏记录）") ([ConsoleColor]::Yellow)
-            Write-CrashLog "CORRUPT_SENTINEL archived to $badPath"
+            Move-ToCorruptArchive $ActiveRunPath
         }
     }
 
-    $pendingFiles = @(Get-ChildItem -Path $crashDir -Filter 'pending_*.json' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime)
+    $pendingFiles = @(Get-ChildItem -LiteralPath $crashDir -Filter 'pending_*.json' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime)
     foreach ($pf in $pendingFiles) {
         $s = $null
         try {
-            $s = Get-Content -Path $pf.FullName -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json
+            $raw = Get-Content -LiteralPath $pf.FullName -Raw -Encoding UTF8 -ErrorAction Stop
+            $s = $raw.TrimStart([char]0xFEFF) | ConvertFrom-Json
+            if ($null -eq $s -or [string]::IsNullOrWhiteSpace([string]$s.run_id)) { throw 'Invalid pending sentinel' }
         } catch {
-            $badPath = Join-Path $crashDir ('corrupt_{0}.json' -f (Get-Date -Format 'yyyyMMdd_HHmmss'))
-            [System.IO.File]::Move($pf.FullName, $badPath)
+            Move-ToCorruptArchive $pf.FullName
             continue
         }
 
@@ -534,11 +678,13 @@ function Resolve-PendingSentinels {
         $stage = [string]$s.stage
         $testName = [string]$s.test_name
         $fmax = [int]$s.fmax_mhz
-        $coArr = if (Test-ValidCO $s.co) { [int[]]@($s.co | ForEach-Object { [int]$_ }) } else { $null }
+        $coArr = if (Test-StructuralCO -CO $s.co) { ConvertTo-IntArray $s.co } else { $null }
         $startUtc = [datetime]::UtcNow.AddMinutes(-10)
-        try { $startUtc = [datetime]::Parse([string]$s.start_time_utc).ToUniversalTime() } catch {}
+        try { $startUtc = Parse-UtcRoundtrip ([string]$s.start_time_utc) } catch {}
+        $upProp = $s.PSObject.Properties['start_uptime_sec']
+        $startUp = if ($null -ne $upProp -and $null -ne $upProp.Value) { [double]$upProp.Value } else { -1 }
 
-        $rebooted = Test-RebootBetweenSentinel $s
+        $rebooted = Test-RebootBetweenSentinel -StartTimeUtc ([string]$s.start_time_utc) -BootTimeUtc ([string]$s.boot_time_utc) -NowUtc ([datetime]::UtcNow) -CurUptimeSec (Get-UptimeSeconds) -StartUptimeSec $startUp
         $classification = 'ABORTED_KILL'
         $ev = $null
 
@@ -563,7 +709,7 @@ function Resolve-PendingSentinels {
             Write-SyncLog $msg ([ConsoleColor]::Yellow)
             Write-CrashLog $msg $runId
             if ($classification -match 'FREEZE') {
-                Write-Host '  [提示] 上次在「分核电压对齐」探测期间发生异常重启（未污染历史安全表）。建议调高 parkCO（例如从 -35 改为 -25）再对齐。' -ForegroundColor Yellow
+                Write-Host "  [提示] 上次在「分核电压对齐」探测期间发生异常重启（未污染历史安全表）。下次对齐建议调高 parkCO（当前为 $park）。" -ForegroundColor Yellow
             }
         } else {
             $recordAsFreeze = $false
@@ -575,7 +721,7 @@ function Resolve-PendingSentinels {
                 Write-Host ("  启动时间: $($s.start_time_local) | 项目: $testName | 目标频率: ${fmax} MHz")
                 Write-Host ("  当时参数: $coStr")
                 if ($script:IsInteractiveConsole) {
-                    $ans = (Read-Host '  上次是硬冻屏/蓝屏吗？(Y=补记为硬冻屏失败，N=视为正常关机/重启)').Trim().ToUpperInvariant()
+                    $ans = (Read-SafeLine '  上次是硬冻屏/蓝屏吗？(Y=补记为硬冻屏失败，N=视为正常关机/重启)').ToUpperInvariant()
                     if ($ans -eq 'Y') { $recordAsFreeze = $true }
                 } else {
                     Write-SyncLog 'RECOVERY_NONINTERACTIVE: 无法确认重启原因，仅写入 crash_history.log，不污染权威账本。' ([ConsoleColor]::Yellow)
@@ -588,7 +734,7 @@ function Resolve-PendingSentinels {
                 $msg = "HARD_FREEZE_RECORDED: $freezeStatus | Fmax=${fmax}MHz | $coStr | $note"
                 Write-SyncLog $msg ([ConsoleColor]::Red)
                 Write-CrashLog $msg $runId
-                Append-ProfileHistory -fmaxMHz $fmax -co $coArr -status $freezeStatus -note $note -eventId ("freeze_" + $runId)
+                Append-ProfileHistory -FmaxMHz $fmax -CO $coArr -Status $freezeStatus -Note $note -EventId ("freeze_" + $runId)
             } else {
                 $msg = "${classification}: $testName | Fmax=${fmax}MHz | $coStr | 启动于 $($s.start_time_local)（未记为硬件冻屏）"
                 Write-SyncLog $msg ([ConsoleColor]::Yellow)
@@ -598,174 +744,47 @@ function Resolve-PendingSentinels {
 
         $archivePath = Join-Path $crashDir ("settled_{0}.json" -f $runId)
         try {
-            if (Test-Path $archivePath) { Remove-Item $archivePath -Force -ErrorAction SilentlyContinue }
+            if (Test-Path -LiteralPath $archivePath) { Remove-Item -LiteralPath $archivePath -Force -ErrorAction SilentlyContinue }
             [System.IO.File]::Move($pf.FullName, $archivePath)
         } catch {}
     }
 }
 
-# --- 4. Baseline & Freeze-Risk Analysis (Reads Authoritative Journal First) ---
-function Get-AllHistoryRecords {
-    Import-LegacyCsvToJournalIfNeeded
-    # Trust authoritative journal exclusively; CSV is strictly an overwritten output view
-    return @(Read-JournalRecords)
+# --- 4. Thin Wrappers around Pure Core Module Functions ---
+function Get-RecommendedBaseline {
+    param([int]$TargetFmax, [string]$TestName, [int]$StepVal = 2)
+    return Get-RecommendedBaselineFromRecords -Records (Get-AllHistoryRecords) -TargetFmax $TargetFmax -ScreenTest $TestName -CoreCount $script:CoreCount -StepVal $StepVal -MinCO $script:MinCOBound
 }
 
-function Get-RecommendedBaseline([int]$targetFmax, [string]$screenTest, [int]$stepVal = 2) {
-    $res = [ordered]@{
-        TargetFmax        = $targetFmax
-        ScreenTest        = $screenTest
-        HasAlignedBase    = $false
-        AlignedCO         = $null
-        AlignedTime       = $null
-        AlignedSig        = $null
-        HasBestPass       = $false
-        BestPassCO        = $null
-        BestPassStatus    = $null
-        BestPassTime      = $null
-        NextDeeperCO      = $null
-        NextAlreadyFailed = $false
-        NextFailStatus    = ''
-    }
-
-    $rows = @(Get-AllHistoryRecords | Where-Object { $_.fmax_mhz -eq $targetFmax })
-    if ($rows.Count -eq 0) { return [pscustomobject]$res }
-
-    $alignedRows = @($rows | Where-Object { $_.status -eq 'ALIGNED_BASE' })
-    if ($alignedRows.Count -gt 0) {
-        $lastAligned = $alignedRows[-1]
-        $res.HasAlignedBase = $true
-        $res.AlignedCO      = [int[]]$lastAligned.co
-        $res.AlignedTime    = $lastAligned.timestamp
-        $res.AlignedSig     = Get-RelSignature $lastAligned.co
-    }
-
-    $passStatusSet = @("PASS_${screenTest}", 'FINAL_STABLE')
-    $failRecords = @()
-    $bestPassRow = $null
-    $bestPassSum = [int]::MaxValue
-
-    foreach ($r in $rows) {
-        $rco = [int[]]$r.co
-        $rSig = Get-RelSignature $rco
-        $rsum = Get-COSum $rco
-
-        if ($r.status -match '^FAIL_') {
-            $failRecords += [pscustomobject]@{ Status=$r.status; CO=$rco; Sig=$rSig; Sum=$rsum; Time=$r.timestamp }
-            continue
-        }
-        if ($res.AlignedSig -and ($rSig -ne $res.AlignedSig)) { continue }
-        if ($passStatusSet -contains $r.status) {
-            if ($rsum -le $bestPassSum) {
-                $bestPassSum = $rsum
-                $bestPassRow = $r
-            }
-        }
-    }
-
-    if ($null -ne $bestPassRow) {
-        $res.HasBestPass    = $true
-        $res.BestPassCO     = [int[]]$bestPassRow.co
-        $res.BestPassStatus = $bestPassRow.status
-        $res.BestPassTime   = $bestPassRow.timestamp
-
-        $deeper = [int[]]@(for ($i = 0; $i -lt 8; $i++) { [Math]::Max($MinCO, $bestPassRow.co[$i] - $stepVal) })
-        $deeperSum = Get-COSum $deeper
-        if ($deeperSum -lt $bestPassSum) {
-            $res.NextDeeperCO = $deeper
-            $deeperSig = Get-RelSignature $deeper
-            foreach ($fr in $failRecords) {
-                $sameSigHit = ($fr.Sig -eq $deeperSig) -and ($deeperSum -le $fr.Sum)
-                $allCoreDom = $true
-                for ($i = 0; $i -lt 8; $i++) {
-                    if ($deeper[$i] -gt $fr.CO[$i]) { $allCoreDom = $false; break }
-                }
-                if ($sameSigHit -or $allCoreDom) {
-                    $res.NextAlreadyFailed = $true
-                    $res.NextFailStatus = $fr.Status
-                    break
-                }
-            }
-        }
-    }
-    return [pscustomobject]$res
+function Find-FreezeHazard {
+    param([int]$TargetFmax, [int[]]$TargetCO)
+    return Find-FreezeHazardFromRecords -Records (Get-AllHistoryRecords) -TargetFmax $TargetFmax -TargetCO $TargetCO
 }
 
-function Find-FreezeHazard([int]$targetFmax, [int[]]$targetCO) {
-    $rows = @(Get-AllHistoryRecords | Where-Object { $_.fmax_mhz -eq $targetFmax -and $_.status -match '^FAIL_.*_FREEZE$' })
-    if ($rows.Count -eq 0) { return $null }
-
-    $tSig = Get-RelSignature $targetCO
-    $tSum = Get-COSum $targetCO
-    $matched = $null
-    $matchedSum = [int]::MinValue
-
-    foreach ($r in $rows) {
-        $fCO = [int[]]$r.co
-        $fSig = Get-RelSignature $fCO
-        $fSum = Get-COSum $fCO
-        # In Ryzen CO, deeper undervolt is MORE NEGATIVE (<=)
-        $sameSigRisk = ($fSig -eq $tSig) -and ($tSum -le $fSum)
-        $allCoreRisk = $true
-        for ($i = 0; $i -lt 8; $i++) {
-            if ($targetCO[$i] -gt $fCO[$i]) { $allCoreRisk = $false; break }
-        }
-        if ($sameSigRisk -or $allCoreRisk) {
-            if ($fSum -gt $matchedSum) {
-                $matchedSum = $fSum
-                $matched = $r
-            }
-        }
-    }
-    return $matched
+function Find-SafeFallbackCO {
+    param([int]$TargetFmax, [int[]]$FreezeCO)
+    return Find-SafeFallbackCOFromRecords -Records (Get-AllHistoryRecords) -TargetFmax $TargetFmax -FreezeCO $FreezeCO
 }
 
-function Find-SafeFallbackCO([int]$targetFmax, [int[]]$freezeCO) {
-    $fSum = Get-COSum $freezeCO
-    $fSig = Get-RelSignature $freezeCO
-    $rows = @(Get-AllHistoryRecords | Where-Object { $_.fmax_mhz -eq $targetFmax })
-    $best = $null
-    $bestSum = [int]::MaxValue
-
-    # Prefer strictly safer FINAL_STABLE / PASS_* in same signature
-    foreach ($r in $rows) {
-        if ($r.status -notin @('FINAL_STABLE','PASS_BKT','PASS_VT3','PASS_BBP','PASS_N63','PASS_SFTv4')) { continue }
-        $rSum = Get-COSum $r.co
-        if ((Get-RelSignature $r.co) -eq $fSig -and $rSum -gt $fSum -and $rSum -lt $bestSum) {
-            $bestSum = $rSum
-            $best = [int[]]$r.co
-        }
-    }
-    if ($null -ne $best) { return $best }
-
-    # Fallback to ALIGNED_BASE if strictly safer
-    $aligned = @($rows | Where-Object { $_.status -eq 'ALIGNED_BASE' })
-    if ($aligned.Count -gt 0 -and (Get-COSum $aligned[-1].co) -gt $fSum) {
-        return [int[]]$aligned[-1].co
-    }
-    return $null
-}
-
-function Confirm-FreezeRiskIfAny([int]$targetFmax, [int[]]$targetCO, [string]$stageLabel) {
-    $hazard = Find-FreezeHazard $targetFmax $targetCO
-    if ($null -eq $hazard) { return $targetCO }
+function Confirm-FreezeRiskIfAny {
+    param([int]$TargetFmax, [int[]]$TargetCO, [string]$StageLabel)
+    $hazard = Find-FreezeHazard -TargetFmax $TargetFmax -TargetCO $TargetCO
+    if ($null -eq $hazard) { return [int[]]$TargetCO }
     if (-not $script:IsInteractiveConsole) {
-        Write-SyncLog ("FREEZE_RISK_WARN (NonInteractive): $stageLabel 目标 " + (Format-CO $targetCO) + " 触发历史冻屏记录 $($hazard.status) " + (Format-CO $hazard.co)) ([ConsoleColor]::Yellow)
-        return $targetCO
+        Write-SyncLog ("FREEZE_RISK_WARN (NonInteractive): $StageLabel 目标 " + (Format-CO $TargetCO) + " 触发历史冻屏记录 $($hazard.status) " + (Format-CO $hazard.co)) ([ConsoleColor]::Yellow)
+        return [int[]]$TargetCO
     }
 
     $freezeCO = [int[]]$hazard.co
-    $safeCO = Find-SafeFallbackCO $targetFmax $freezeCO
-    $backoffCO = [int[]]@(for ($i = 0; $i -lt 8; $i++) { [Math]::Min($MaxCO, $freezeCO[$i] + 2) })
+    $safeCO = Find-SafeFallbackCO -TargetFmax $TargetFmax -FreezeCO $freezeCO
+    $backoffCO = [int[]]@(for ($i = 0; $i -lt $freezeCO.Count; $i++) { [Math]::Min($script:MaxCOBound, $freezeCO[$i] + 2) })
 
     Write-Host ''
-    Write-Host "================ [冻屏风险预警 · $stageLabel] ================" -ForegroundColor Red
-    Write-Host ("  历史冻屏 : $(Format-StatusCn $hazard.status) @ $($hazard.timestamp) (目标频率 ${targetFmax} MHz)") -ForegroundColor Red
+    Write-Host "================ [冻屏风险预警 · $StageLabel] ================" -ForegroundColor Red
+    Write-Host ("  历史冻屏 : $(Format-StatusCn $hazard.status) @ $($hazard.timestamp) (目标频率 ${TargetFmax} MHz)") -ForegroundColor Red
     Write-Host ('  冻屏参数 : ' + (Format-CO $freezeCO)) -ForegroundColor Red
-    Write-Host ('  本次目标 : ' + (Format-CO $targetCO)) -ForegroundColor Yellow
-    if ($null -ne $safeCO) {
-        Write-Host ('  推荐安全 : ' + (Format-CO $safeCO)) -ForegroundColor Green
-    }
+    Write-Host ('  本次目标 : ' + (Format-CO $TargetCO)) -ForegroundColor Yellow
+    if ($null -ne $safeCO) { Write-Host ('  推荐安全 : ' + (Format-CO $safeCO)) -ForegroundColor Green }
     Write-Host ('  冻屏 +2  : ' + (Format-CO $backoffCO)) -ForegroundColor Cyan
     Write-Host '--------------------------------------------------------------'
     if ($null -ne $safeCO) { Write-Host '  [1] 回调到推荐安全值并继续（默认）' }
@@ -775,146 +794,159 @@ function Confirm-FreezeRiskIfAny([int]$targetFmax, [int[]]$targetCO, [string]$st
 
     while ($true) {
         $defTip = if ($null -ne $safeCO) { '1' } else { '2' }
-        $pick = (Read-Host "请选择 [0-3，回车=$defTip]").Trim()
+        $pick = Read-SafeLine "请选择 [0-3，回车=$defTip]"
         if ($pick -eq '') { $pick = $defTip }
         if ($pick -eq '0') { return $null }
-        if ($pick -eq '1' -and $null -ne $safeCO) { return $safeCO }
-        if ($pick -eq '2') { return $backoffCO }
-        if ($pick -eq '3') { return $targetCO }
+        if ($pick -eq '1' -and $null -ne $safeCO) { return [int[]]$safeCO }
+        if ($pick -eq '2') { return [int[]]$backoffCO }
+        if ($pick -eq '3') { return [int[]]$TargetCO }
         Write-Host '  无效选项，请重新输入。' -ForegroundColor Red
     }
 }
 
-# --- 5. SMU Helpers (Log-First -> Retry 3x -> Forced Readback -> Save Profile) ---
-function To-Signed32([uint32]$u) {
-    if ($u -ge 2147483648) { return [int]([int64]$u - 4294967296) }
-    return [int]$u
+# --- 5. SMU Adapter Layer (Single-CCD Dynamic CoreSlots) ---
+function To-Signed32 { param([uint32]$U) if ($U -ge 2147483648) { return [int]([int64]$U - 4294967296) }; return [int]$U }
+
+function Invoke-WithRetry {
+    param([string]$Label, [scriptblock]$Action, [int]$MaxRetries = 3, [int]$DelaySec = 1)
+    for ($attempt = 1; $attempt -le $MaxRetries; $attempt++) {
+        $res = & $Action $attempt
+        if ($res.Ok) { return $res.Value }
+        Write-SyncLog ("${Label}_RETRY attempt=$attempt detail=$($res.Detail)") ([ConsoleColor]::Yellow)
+        if ($attempt -lt $MaxRetries) { Start-Sleep -Seconds $DelaySec }
+    }
+    Write-SyncLog ("${Label}_FATAL: 连续 $MaxRetries 次校验失败，安全中止。") ([ConsoleColor]::Red)
+    throw "$Label verification failed after $MaxRetries retries"
 }
 
-function Read-AllCO($cpu) {
-    $arr = @()
-    for ($i = 0; $i -lt 8; $i++) {
-        $arr += (To-Signed32 ($cpu.GetPsmMarginSingleCore([uint32]$i, [uint32]0, [uint32]0)))
+function Read-AllCO {
+    param($Cpu)
+    $list = New-Object System.Collections.Generic.List[int]
+    foreach ($slot in $script:CoreSlots) {
+        $raw = $Cpu.GetPsmMarginSingleCore([uint32]$slot, [uint32]0, [uint32]0)
+        if ($null -eq $raw) { throw "SMU 读取物理核槽位 $slot CO 失败（返回 null）" }
+        [void]$list.Add((To-Signed32 ([uint32]$raw)))
     }
-    return [int[]]$arr
+    return [int[]]$list.ToArray()
 }
 
-function Set-AllCOVerified($cpu, [int[]]$target, [int]$maxRetries = 3, [bool]$silentLog = $false) {
-    if (-not (Test-ValidCO $target)) {
-        throw ('Refusing to apply invalid CO values: ' + ($target -join ','))
+function Set-AllCOVerified {
+    param($Cpu, [int[]]$Target, [int]$MaxRetries = 3, [bool]$SilentLog = $false)
+    if (-not (Test-TuningCO -CO $Target -ExpectedCount $script:CoreCount -MinCO $script:MinCOBound -MaxCO $script:MaxCOBound)) {
+        throw ('拒绝写入非法或越界 CO: ' + ($Target -join ','))
     }
-    if (-not $silentLog) { Write-SyncLog ('SMU_WRITE_ATTEMPT -> ' + (Format-CO $target)) ([ConsoleColor]::DarkCyan) }
-    for ($attempt = 1; $attempt -le $maxRetries; $attempt++) {
+    if (-not $SilentLog) { Write-SyncLog ('SMU_WRITE_ATTEMPT -> ' + (Format-CO $Target)) ([ConsoleColor]::DarkCyan) }
+    $verified = Invoke-WithRetry -Label 'SMU_CO' -MaxRetries $MaxRetries -Action {
+        param($attempt)
         $writeOk = $true
-        for ($i = 0; $i -lt 8; $i++) {
-            $ok = $cpu.SetPsmMarginSingleCore([uint32]$i, [uint32]0, [uint32]0, $target[$i])
-            if (-not $ok) {
+        for ($i = 0; $i -lt $script:CoreCount; $i++) {
+            $slot = [uint32]$script:CoreSlots[$i]
+            if (-not $Cpu.SetPsmMarginSingleCore($slot, [uint32]0, [uint32]0, $Target[$i])) {
                 $writeOk = $false
-                Write-SyncLog ("SMU_WRITE_ERR attempt=$attempt Core=$i target=$($target[$i]) returned False") ([ConsoleColor]::Red)
+                Write-SyncLog ("SMU_WRITE_ERR attempt=$attempt C$i(slot=$slot) target=$($Target[$i])") ([ConsoleColor]::Red)
             }
         }
         Start-Sleep -Milliseconds 250
-        $rb = Read-AllCO $cpu
+        $rb = Read-AllCO $Cpu
         $match = $true
-        for ($i = 0; $i -lt 8; $i++) {
-            if ($rb[$i] -ne $target[$i]) { $match = $false }
+        for ($i = 0; $i -lt $script:CoreCount; $i++) {
+            if ($rb[$i] -ne $Target[$i]) { $match = $false; break }
         }
-        if ($writeOk -and $match) {
-            if (-not $silentLog) {
-                Write-SyncLog ('SMU_WRITE_OK (verified) -> ' + (Format-CO $rb)) ([ConsoleColor]::Green)
-                Save-Profile -fileName 'last_applied.json' -fmaxMHz ($cpu.GetFMax()) -co $rb -note '最近一次写入 CPU 的参数'
-            }
-            return $rb
-        }
-        Write-SyncLog ("SMU_READBACK_MISMATCH attempt=$attempt got=(" + (Format-CO $rb) + ') retrying...') ([ConsoleColor]::Yellow)
-        Start-Sleep -Seconds 1
+        return [pscustomobject]@{ Ok = ($writeOk -and $match); Value = $rb; Detail = ('got=' + (Format-CO $rb)) }
     }
-    Write-SyncLog 'SMU_FATAL: Failed to apply and verify CO after 3 attempts. Aborting safely.' ([ConsoleColor]::Red)
-    throw 'SMU write verification failed after 3 retries'
+    if (-not $SilentLog) {
+        Write-SyncLog ('SMU_WRITE_OK (verified) -> ' + (Format-CO $verified)) ([ConsoleColor]::Green)
+        Save-Profile -FileName 'last_applied.json' -FmaxMHz ($Cpu.GetFMax()) -CO $verified -Note '最近一次写入 CPU 的参数'
+    }
+    return [int[]]$verified
 }
 
-function Set-FMaxVerified($cpu, [uint32]$targetMHz, [int]$maxRetries = 3) {
-    $before = $cpu.GetFMax()
-    Write-SyncLog ("SMU_FMAX_ATTEMPT -> before=${before}MHz target=${targetMHz}MHz") ([ConsoleColor]::DarkCyan)
-    for ($attempt = 1; $attempt -le $maxRetries; $attempt++) {
-        $ok = $cpu.SetFMax($targetMHz)
+function Set-FMaxVerified {
+    param($Cpu, [uint32]$TargetMHz, [int]$MaxRetries = 3)
+    if ($TargetMHz -lt $script:MinFmaxMHz -or $TargetMHz -gt $script:MaxFmaxMHz) {
+        throw "目标频率 $TargetMHz MHz 超出安全范围 ($($script:MinFmaxMHz)~$($script:MaxFmaxMHz) MHz)"
+    }
+    $before = $Cpu.GetFMax()
+    Write-SyncLog "SMU_FMAX_ATTEMPT -> before=${before}MHz target=${TargetMHz}MHz" ([ConsoleColor]::DarkCyan)
+    $verified = Invoke-WithRetry -Label 'SMU_FMAX' -MaxRetries $MaxRetries -Action {
+        param($attempt)
+        $ok = $Cpu.SetFMax($TargetMHz)
         Start-Sleep -Milliseconds 300
-        $rb = $cpu.GetFMax()
-        if ($ok -and $rb -eq $targetMHz) {
-            Write-SyncLog ("SMU_FMAX_OK (verified) -> ${rb}MHz") ([ConsoleColor]::Green)
-            Save-Profile -fileName 'last_applied.json' -fmaxMHz $rb -co (Read-AllCO $cpu) -note '最近一次调整目标频率时的参数'
-            return $rb
-        }
-        Write-SyncLog ("SMU_FMAX_MISMATCH attempt=$attempt ok=$ok readback=${rb}MHz retrying...") ([ConsoleColor]::Yellow)
-        Start-Sleep -Seconds 1
+        $rb = $Cpu.GetFMax()
+        return [pscustomobject]@{ Ok = ($ok -and $rb -eq $TargetMHz); Value = $rb; Detail = "ok=$ok readback=${rb}MHz" }
     }
-    Write-SyncLog "SMU_FATAL: Failed to set/verify FMax=${targetMHz}MHz after 3 attempts. Aborting safely." ([ConsoleColor]::Red)
-    throw 'SMU SetFMax verification failed'
+    Write-SyncLog "SMU_FMAX_OK (verified) -> ${verified}MHz" ([ConsoleColor]::Green)
+    Save-Profile -FileName 'last_applied.json' -FmaxMHz ([int]$verified) -CO (Read-AllCO $Cpu) -Note '最近一次调整目标频率时的参数'
+    return [int]$verified
 }
 
-function Measure-SteadyVid($cpu, [int]$samples = 7, [int]$intervalMs = 200) {
+function Measure-SteadyVid {
+    param($Cpu, [int]$Samples = 7, [int]$IntervalMs = 200)
     Start-Sleep -Milliseconds 450
-    $vals = @()
-    for ($k = 0; $k -lt $samples; $k++) {
-        [void]$cpu.RefreshPowerTable()
-        $v = [double]$cpu.powerTable.VDDCR_VDD_VID
-        if ($v -gt 0.5 -and $v -lt 1.7) { $vals += $v }
-        Start-Sleep -Milliseconds $intervalMs
+    $vals = New-Object System.Collections.Generic.List[double]
+    for ($k = 0; $k -lt $Samples; $k++) {
+        [void]$Cpu.RefreshPowerTable()
+        $v = [double]$Cpu.powerTable.VDDCR_VDD_VID
+        if ($v -gt 0.5 -and $v -lt 1.7) { [void]$vals.Add($v) }
+        Start-Sleep -Milliseconds $IntervalMs
     }
-    if ($vals.Count -eq 0) { throw 'Unable to read valid VDDCR_VDD_VID from PowerTable' }
-    $sorted = $vals | Sort-Object
+    if ($vals.Count -eq 0) { throw '无法从 SMU PowerTable 读取有效 VDDCR_VDD_VID' }
+    $sorted = @($vals | Sort-Object)
     if ($sorted.Count -ge 5) { $sorted = $sorted[1..($sorted.Count - 2)] }
     return ($sorted | Measure-Object -Average).Average
 }
 
-function Get-WheaCount([datetime]$since) {
+function Get-WheaCount {
+    param([datetime]$Since)
     if (-not $script:EventLogAvailable) { return $null }
     try {
-        $ev = Get-WinEvent -FilterHashtable @{ LogName='System'; ProviderName='Microsoft-Windows-WHEA-Logger'; StartTime=$since } -ErrorAction SilentlyContinue
+        $ev = Get-WinEvent -FilterHashtable @{ LogName='System'; ProviderName='Microsoft-Windows-WHEA-Logger'; StartTime=$Since } -ErrorAction SilentlyContinue
         if ($null -eq $ev) { return 0 }
         return @($ev).Count
-    } catch {
-        return $null
-    }
+    } catch { return $null }
 }
 
-function Format-TimeSpanSec([int]$sec) {
-    $m = [int][Math]::Floor($sec / 60)
-    $s = [int]($sec % 60)
-    return ('{0:D2}:{1:D2}' -f $m, $s)
+function Stop-ProcessTreeSafe {
+    param($Proc)
+    if ($null -eq $Proc) { return }
+    try { if ($Proc.HasExited) { return } } catch { return }
+    try {
+        & taskkill.exe /F /T /PID $Proc.Id 2>&1 | Out-Null
+    } catch {}
+    Start-Sleep -Milliseconds 200
+    try {
+        if (-not $Proc.HasExited) { $Proc.Kill() }
+    } catch {}
 }
 
-function Get-CompletedIterCount([string]$text, [string]$testName) {
-    if ([string]::IsNullOrEmpty($text)) { return 0 }
-    $count = 0
-    $curIter = -1
-    $passPattern = "^\s*Running\s+${testName}:\s+Passed\b"
-    foreach ($line in ($text -split "`r?`n")) {
-        if ($line -match '^\s*Iteration:\s*(\d+)\b') {
-            $curIter = [int]$Matches[1]
-        } elseif ($curIter -ge 1 -and $line -match $passPattern) {
-            $count++
-            $curIter = -1
-        }
-    }
-    return $count
+function Get-SteadyMemConfig {
+    # ~5% of physical RAM, clamped between 256 MiB and 1536 MiB total
+    $totalMb = 16384
+    try {
+        $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
+        $totalMb = [int]([double]$os.TotalVisibleMemorySize / 1024.0)
+    } catch {}
+    $targetTotalMb = [int][Math]::Max(256, [Math]::Min(1536, [Math]::Floor($totalMb * 0.05)))
+    $threads = [Math]::Max(1, $script:CoreCount)
+    $perThreadMb = [Math]::Max(32, [int][Math]::Floor($targetTotalMb / $threads))
+    return [pscustomobject]@{ Threads = $threads; MbPerThread = $perThreadMb; TotalMb = ($threads * $perThreadMb) }
 }
 
-# --- Interactive Abort Guard (Long-running stages only; N/n resumes, Y/y aborts to menu) ---
-function Set-CtrlCIntercept([bool]$enable) {
+# --- 6. Interactive Abort Guard ---
+function Set-CtrlCIntercept {
+    param([bool]$Enable)
     if ($script:IsInteractiveConsole) {
-        try { [Console]::TreatControlCAsInput = $enable } catch {}
+        try { [Console]::TreatControlCAsInput = $Enable } catch {}
     }
 }
 
 function Clear-PendingKeys {
     if (-not $script:IsInteractiveConsole) { return }
-    try {
-        while ([Console]::KeyAvailable) { [void][Console]::ReadKey($true) }
-    } catch {}
+    try { while ([Console]::KeyAvailable) { [void][Console]::ReadKey($true) } } catch {}
 }
 
-function Test-UserAbortRequested([string]$stageLabel) {
+function Test-UserAbortRequested {
+    param([string]$StageLabel)
     if (-not $script:IsInteractiveConsole) { return $false }
     try {
         while ([Console]::KeyAvailable) {
@@ -924,7 +956,7 @@ function Test-UserAbortRequested([string]$stageLabel) {
             if ($isCtrlC -or $isQ) {
                 Clear-PendingKeys
                 Write-Host ''
-                Write-Host "  [中断确认] 检测到中止请求，是否停止当前「$stageLabel」并返回主菜单？(Y/N): " -NoNewline -ForegroundColor Yellow
+                Write-Host "  [中断确认] 是否停止「$StageLabel」并返回主菜单？(Y/N): " -NoNewline -ForegroundColor Yellow
                 while ($true) {
                     $ans = [Console]::ReadKey($true)
                     $ch = [char]::ToUpperInvariant($ans.KeyChar)
@@ -932,7 +964,7 @@ function Test-UserAbortRequested([string]$stageLabel) {
                         Write-Host 'Y' -ForegroundColor Red
                         return $true
                     } elseif ($ch -eq 'N') {
-                        Write-Host 'N（继续执行）' -ForegroundColor Green
+                        Write-Host 'N（继续）' -ForegroundColor Green
                         Clear-PendingKeys
                         return $false
                     }
@@ -943,143 +975,151 @@ function Test-UserAbortRequested([string]$stageLabel) {
     return $false
 }
 
-# --- 6. Automatic Per-Core VID Voltage Alignment (Dedicated ALIGN Sentinel + Guaranteed Finally Restore) ---
-function Invoke-AutoVidAlign($cpu, [int]$baseWorstCO = -20, [int]$parkCO = -35) {
-    $curFmax = $cpu.GetFMax()
-    $origCO  = Read-AllCO $cpu
+# --- 7. Automatic Per-Core VID Voltage Alignment (Dynamic Single-CCD Cores) ---
+function Invoke-AutoVidAlign {
+    param($Cpu, [int]$AlignBaseWorstCO = -20, [int]$AlignParkCO = -35)
+    $curFmax = $Cpu.GetFMax()
+    $origCO  = Read-AllCO $Cpu
     $runId   = New-RunId
     $alignCommitted = $false
     $userAborted = $false
+    $memCfg = Get-SteadyMemConfig
+    $parkFloor = [Math]::Max($script:MinCOBound, [Math]::Min($AlignParkCO, -42))
 
-    Write-SyncLog ("ALIGN_START Fmax=${curFmax}MHz BaseWorstCO=$baseWorstCO SafeParkCO=$parkCO") ([ConsoleColor]::Cyan)
-    Write-Host '  正在启动内置 5% 恒定内存访存负载（纯内存读写，零盘伤，按 Ctrl+C/Q 可安全中止并还原 CO）...' -ForegroundColor DarkGray
-
-    [void][PowerKeepAwake]::SetThreadExecutionState([PowerKeepAwake]::ES_CONTINUOUS -bor [PowerKeepAwake]::ES_SYSTEM_REQUIRED)
-    Set-CtrlCIntercept $true
-    Clear-PendingKeys
-    Set-ActiveRun -RunId $runId -Stage 'ALIGN' -TestName 'ALIGN' -FmaxMHz $curFmax -CO $origCO -OrigCO $origCO -ParkCO $parkCO -ProbeCore -1
-    [SteadyMemLoader]::Start(8, 180)
-    Start-Sleep -Seconds 4
-
+    # Everything including warmup is inside try..finally so origCO is ALWAYS restored on Ctrl+C/error
     try {
-        Write-Host '  [1/3] 探测 8 核原始体质（寻找 VID 最高的最差核）...' -ForegroundColor Cyan
-        $rawVids = @(0.0) * 8
-        for ($c = 0; $c -lt 8; $c++) {
+        [void][PowerKeepAwake]::SetThreadExecutionState([PowerKeepAwake]::ES_CONTINUOUS -bor [PowerKeepAwake]::ES_SYSTEM_REQUIRED)
+        Set-CtrlCIntercept $true
+        Clear-PendingKeys
+        Set-ActiveRun -RunId $runId -Stage 'ALIGN' -TestName 'ALIGN' -FmaxMHz $curFmax -CO $origCO -OrigCO $origCO -ParkCO $AlignParkCO -ProbeCore -1 -DurableFlush $true
+
+        Write-SyncLog "ALIGN_START Cores=$($script:CoreCount) Fmax=${curFmax}MHz BaseWorstCO=$AlignBaseWorstCO SafeParkCO=$AlignParkCO MemLoad=$($memCfg.TotalMb)MB" ([ConsoleColor]::Cyan)
+        Write-Host "  正在启动内置 $($memCfg.TotalMb)MB 恒定内存负载（纯内存读写，按 Ctrl+C/Q 可中止并还原 CO）..." -ForegroundColor DarkGray
+
+        if (-not [SteadyMemLoader]::Start($memCfg.Threads, $memCfg.MbPerThread)) {
+            throw '无法分配对齐测试所需的内存负载'
+        }
+        # Interruptible 4s warmup
+        for ($w = 0; $w -lt 8; $w++) {
             if (Test-UserAbortRequested '分核电压对齐') { $userAborted = $true; return $null }
-            $probe = [int[]]@(for ($i = 0; $i -lt 8; $i++) { if ($i -eq $c) { 0 } else { $parkCO } })
-            Set-ActiveRun -RunId $runId -Stage 'ALIGN' -TestName 'ALIGN' -FmaxMHz $curFmax -CO $probe -OrigCO $origCO -ParkCO $parkCO -ProbeCore $c
-            [void](Set-AllCOVerified $cpu $probe 3 $true)
-            $v = Measure-SteadyVid $cpu 9 200
+            Start-Sleep -Milliseconds 500
+        }
+
+        Write-Host "  [1/3] 探测 $($script:CoreCount) 核原始体质（寻找 VID 最高的最差核）..." -ForegroundColor Cyan
+        $rawVids = @(0.0) * $script:CoreCount
+        for ($c = 0; $c -lt $script:CoreCount; $c++) {
+            if (Test-UserAbortRequested '分核电压对齐') { $userAborted = $true; return $null }
+            $probe = [int[]]@(for ($i = 0; $i -lt $script:CoreCount; $i++) { if ($i -eq $c) { 0 } else { $AlignParkCO } })
+            Set-ActiveRun -RunId $runId -Stage 'ALIGN' -TestName 'ALIGN' -FmaxMHz $curFmax -CO $probe -OrigCO $origCO -ParkCO $AlignParkCO -ProbeCore $c -DurableFlush $false
+            [void](Set-AllCOVerified $Cpu $probe 3 $true)
+            $v = Measure-SteadyVid $Cpu 9 200
             $rawVids[$c] = $v
-            Write-Host ('        Core {0} (CO=0): VID = {1:N4} V' -f $c, $v)
+            Write-Host ("        C{0} (CO=0): VID = {1} V" -f $c, (Format-InvariantDouble $v 4))
         }
 
         $worstCore = 0
-        for ($c = 1; $c -lt 8; $c++) {
+        for ($c = 1; $c -lt $script:CoreCount; $c++) {
             if ($rawVids[$c] -gt $rawVids[$worstCore]) { $worstCore = $c }
         }
-        Write-SyncLog ('ALIGN_WORST_CORE -> Core {0} (Raw VID={1:N4}V)' -f $worstCore, $rawVids[$worstCore]) ([ConsoleColor]::Yellow)
+        Write-SyncLog ("ALIGN_WORST_CORE -> C{0} (Raw VID={1}V)" -f $worstCore, (Format-InvariantDouble $rawVids[$worstCore] 4)) ([ConsoleColor]::Yellow)
 
         if (Test-UserAbortRequested '分核电压对齐') { $userAborted = $true; return $null }
-        Write-Host ("  [2/3] 锁定最差核 Core $worstCore = $baseWorstCO，读取基准电压 V_ref...") -ForegroundColor Cyan
-        $refProbe = [int[]]@(for ($i = 0; $i -lt 8; $i++) { if ($i -eq $worstCore) { $baseWorstCO } else { $parkCO } })
-        Set-ActiveRun -RunId $runId -Stage 'ALIGN' -TestName 'ALIGN' -FmaxMHz $curFmax -CO $refProbe -OrigCO $origCO -ParkCO $parkCO -ProbeCore $worstCore
-        [void](Set-AllCOVerified $cpu $refProbe 3 $true)
-        $vRef = Measure-SteadyVid $cpu 9 200
-        Write-SyncLog ('ALIGN_VREF -> Core {0} @ {1} : V_ref = {2:N4} V' -f $worstCore, $baseWorstCO, $vRef) ([ConsoleColor]::Green)
+        Write-Host ("  [2/3] 锁定最差核 C$worstCore = $AlignBaseWorstCO，读取基准电压 V_ref...") -ForegroundColor Cyan
+        $refProbe = [int[]]@(for ($i = 0; $i -lt $script:CoreCount; $i++) { if ($i -eq $worstCore) { $AlignBaseWorstCO } else { $AlignParkCO } })
+        Set-ActiveRun -RunId $runId -Stage 'ALIGN' -TestName 'ALIGN' -FmaxMHz $curFmax -CO $refProbe -OrigCO $origCO -ParkCO $AlignParkCO -ProbeCore $worstCore -DurableFlush $false
+        [void](Set-AllCOVerified $Cpu $refProbe 3 $true)
+        $vRef = Measure-SteadyVid $Cpu 9 200
+        $vRefStr = Format-InvariantDouble $vRef 4
+        Write-SyncLog "ALIGN_VREF -> C$worstCore @ $AlignBaseWorstCO : V_ref = $vRefStr V" ([ConsoleColor]::Green)
 
-        Write-Host ('  [3/3] 逐核二分对齐至 V_ref = {0:N4} V（误差 <= 2 mV）...' -f $vRef) -ForegroundColor Cyan
-        $alignedCO  = @(0) * 8
-        $alignedVid = @(0.0) * 8
-        $alignedCO[$worstCore]  = $baseWorstCO
-        $alignedVid[$worstCore] = $vRef
+        Write-Host "  [3/3] 逐核二分对齐至 V_ref = $vRefStr V（目标误差 <= 1.5 mV）..." -ForegroundColor Cyan
+        $alignedCO = @(0) * $script:CoreCount
+        $alignedCO[$worstCore] = $AlignBaseWorstCO
 
-        for ($c = 0; $c -lt 8; $c++) {
+        for ($c = 0; $c -lt $script:CoreCount; $c++) {
             if ($c -eq $worstCore) { continue }
-            $lo = -42
-            $hi = 0
-            $bestCO  = $baseWorstCO
+            $lo = $parkFloor
+            $hi = $script:MaxCOBound
+            $bestCO = $AlignBaseWorstCO
             $bestVid = 0.0
             $bestDiff = 99.0
 
             while ($lo -le $hi) {
                 if (Test-UserAbortRequested '分核电压对齐') { $userAborted = $true; return $null }
                 $mid = [int][Math]::Floor(($lo + $hi) / 2)
-                $safePark = [Math]::Min($parkCO, $mid - 6)
-                if ($safePark -lt -42) { $safePark = -42 }
-                $probe = [int[]]@(for ($i = 0; $i -lt 8; $i++) { if ($i -eq $c) { $mid } else { $safePark } })
-                Set-ActiveRun -RunId $runId -Stage 'ALIGN' -TestName 'ALIGN' -FmaxMHz $curFmax -CO $probe -OrigCO $origCO -ParkCO $safePark -ProbeCore $c
-                [void](Set-AllCOVerified $cpu $probe 3 $true)
-                $v = Measure-SteadyVid $cpu 6 180
+                # Respect user's safe parkCO when searching shallower values; only lower if mid itself approaches parkCO
+                $safePark = [Math]::Max($parkFloor, [Math]::Min($AlignParkCO, $mid - 4))
+                $probe = [int[]]@(for ($i = 0; $i -lt $script:CoreCount; $i++) { if ($i -eq $c) { $mid } else { $safePark } })
+                Set-ActiveRun -RunId $runId -Stage 'ALIGN' -TestName 'ALIGN' -FmaxMHz $curFmax -CO $probe -OrigCO $origCO -ParkCO $safePark -ProbeCore $c -DurableFlush $false
+                [void](Set-AllCOVerified $Cpu $probe 3 $true)
+                $v = Measure-SteadyVid $Cpu 6 180
                 $diff = [Math]::Abs($v - $vRef)
 
                 if ($diff -lt $bestDiff) {
-                    $bestDiff = $diff
-                    $bestCO   = $mid
-                    $bestVid  = $v
+                    $bestDiff = $diff; $bestCO = $mid; $bestVid = $v
                 }
                 if ($diff -le 0.0015) { break }
-
                 if ($v -gt $vRef) { $hi = $mid - 1 } else { $lo = $mid + 1 }
             }
 
-            $alignedCO[$c]  = $bestCO
-            $alignedVid[$c] = $bestVid
+            $alignedCO[$c] = $bestCO
             $deltaMv = ($bestVid - $vRef) * 1000.0
-            Write-Host ('        Core {0} -> CO={1,3} | VID={2:N4} V (误差 {3:+0.0;-0.0;0.0} mV)' -f $c, $bestCO, $bestVid, $deltaMv) -ForegroundColor Green
+            $color = if ([Math]::Abs($deltaMv) -gt 3.0) { [ConsoleColor]::Yellow } else { [ConsoleColor]::Green }
+            $warnTxt = if ([Math]::Abs($deltaMv) -gt 3.0) { ' [偏大，建议人工复核]' } else { '' }
+            Write-Host ("        C{0} -> CO={1,3} | VID={2} V (误差 {3} mV){4}" -f $c, $bestCO, (Format-InvariantDouble $bestVid 4), (Format-InvariantDouble $deltaMv 1 -Signed), $warnTxt) -ForegroundColor $color
         }
 
         [SteadyMemLoader]::Stop()
         Start-Sleep -Milliseconds 500
 
-        $finalCO = Set-AllCOVerified $cpu ([int[]]$alignedCO) 3 $false
+        $finalCO = Set-AllCOVerified $Cpu ([int[]]$alignedCO) 3 $false
         $alignCommitted = $true
-        Save-Profile -fileName 'aligned_base.json' -fmaxMHz $curFmax -co $finalCO -note ("以最差核 C${worstCore}=${baseWorstCO} 为基准对齐（基准电压 {0:N4}V）" -f $vRef)
-        Append-ProfileHistory -fmaxMHz $curFmax -co $finalCO -status 'ALIGNED_BASE' -note ("最差核 C${worstCore}，基准电压 {0:N4}V" -f $vRef)
+        Save-Profile -FileName 'aligned_base.json' -FmaxMHz $curFmax -CO $finalCO -Note "以最差核 C${worstCore}=${AlignBaseWorstCO} 为基准对齐（基准电压 ${vRefStr}V）"
+        Append-ProfileHistory -FmaxMHz $curFmax -CO $finalCO -Status 'ALIGNED_BASE' -Note "最差核 C${worstCore}，基准电压 ${vRefStr}V"
         Write-SyncLog ('ALIGN_DONE -> ' + (Format-CO $finalCO) + ' (已存至 profile\aligned_base.json)') ([ConsoleColor]::Green)
-        return $finalCO
+        return [int[]]$finalCO
     } finally {
         Set-CtrlCIntercept $false
         [SteadyMemLoader]::Stop()
         if (-not $alignCommitted) {
-            if ($userAborted) {
-                Write-SyncLog ('ALIGN_ABORTED: 用户主动中止，正在还原对齐前 CO -> ' + (Format-CO $origCO)) ([ConsoleColor]::Yellow)
-            } else {
-                Write-SyncLog ('ALIGN_RESTORE: 对齐未完成，正在还原对齐前 CO -> ' + (Format-CO $origCO)) ([ConsoleColor]::Yellow)
-            }
-            try { [void](Set-AllCOVerified $cpu $origCO 3 $false) } catch {}
+            $tag = if ($userAborted) { 'ALIGN_ABORTED: 用户主动中止' } else { 'ALIGN_RESTORE: 对齐未完成' }
+            Write-SyncLog ("${tag}，正在还原对齐前 CO -> " + (Format-CO $origCO)) ([ConsoleColor]::Yellow)
+            try { [void](Set-AllCOVerified $Cpu $origCO 3 $false) } catch {}
         }
         Clear-ActiveRun $runId
         [void][PowerKeepAwake]::SetThreadExecutionState([PowerKeepAwake]::ES_CONTINUOUS)
     }
 }
 
-# --- 7. Phase 1 Runner: y-cruncher Screening (Stop on Target Completed Iterations, Excl. Iter 0) ---
-function Run-YcScreen([int]$round, [int]$fmaxMHz, [int[]]$co, [string]$testName, [int]$targetIters, [int]$heartbeatSec) {
-    $runId       = New-RunId
-    $stamp       = Get-Date -Format 'yyyyMMdd_HHmmss'
-    $outFile     = Join-Path $ycLogDir "${stamp}_${testName}_r${round}.txt"
-    $errFile     = Join-Path $ycLogDir "${stamp}_${testName}_r${round}.err.txt"
-    $iterSec     = 120
-    $ycTotalSec  = ($targetIters * $iterSec) + 60
-    $hardMaxSec  = ($targetIters * $iterSec) + 240
-
-    Set-CtrlCIntercept $true
-    Clear-PendingKeys
-    Set-ActiveRun -RunId $runId -Stage 'PHASE1' -TestName $testName -FmaxMHz $fmaxMHz -CO $co -Round $round -YcLog $outFile
-    Write-SyncLog ("PHASE1_START Round=$round Test=$testName Fmax=${fmaxMHz}MHz TargetIters=$targetIters (excl. Iter0, ${iterSec}s/iter) Heartbeat=${heartbeatSec}s | " + (Format-CO $co)) ([ConsoleColor]::Cyan)
+# --- 8. Phase 1 Runner: y-cruncher Screening (Incremental Tail Read + Anchored Error Detection) ---
+function Run-YcScreen {
+    param([int]$Round, [int]$FmaxMHz, [int[]]$CO, [string]$TestName, [int]$TargetIters, [int]$HeartbeatSec)
+    $runId      = New-RunId
+    $stamp      = Get-Date -Format 'yyyyMMdd_HHmmss'
+    $outFile    = Join-Path $ycLogDir "${stamp}_${TestName}_r${Round}.txt"
+    $errFile    = Join-Path $ycLogDir "${stamp}_${TestName}_r${Round}.err.txt"
+    $iterSec    = 120
+    $ycTotalSec = ($TargetIters * $iterSec) + 60
+    $hardMaxSec = ($TargetIters * $iterSec) + 240
 
     $start = Get-Date
     $proc = $null
-    $lastSize = -1
+    $lastOffset = [long]0
+    $accumulated = New-Object System.Text.StringBuilder
     $lastChange = Get-Date
     $killReason = $null
     $reachedTarget = $false
     $userAborted = $false
     $tick = 0
+    $lastIterDone = 0
+
+    Set-CtrlCIntercept $true
+    Clear-PendingKeys
+    Set-ActiveRun -RunId $runId -Stage 'PHASE1' -TestName $TestName -FmaxMHz $FmaxMHz -CO $CO -Round $Round -YcLog $outFile -DurableFlush $true
+    Write-SyncLog ("PHASE1_START Round=$Round Test=$TestName Fmax=${FmaxMHz}MHz TargetIters=$TargetIters (excl. Iter0, ${iterSec}s/iter) Heartbeat=${HeartbeatSec}s | " + (Format-CO $CO)) ([ConsoleColor]::Cyan)
 
     try {
-        $argsStr = "pause:-2 skip-warnings stress -D:$iterSec -TL:$ycTotalSec $testName"
+        $argsStr = "pause:-2 skip-warnings stress -D:$iterSec -TL:$ycTotalSec $TestName"
         $proc = Start-Process -FilePath $YcExe -ArgumentList $argsStr -WorkingDirectory (Split-Path $YcExe) `
             -RedirectStandardOutput $outFile -RedirectStandardError $errFile -PassThru -WindowStyle Hidden
 
@@ -1087,143 +1127,178 @@ function Run-YcScreen([int]$round, [int]$fmaxMHz, [int[]]$co, [string]$testName,
             Start-Sleep -Seconds 2
             $tick++
             $promptBefore = Get-Date
-            if (Test-UserAbortRequested "试错 $testName") {
+            if (Test-UserAbortRequested "试错 $TestName") {
                 $userAborted = $true
                 $killReason = 'USER_ABORTED'
-                & taskkill.exe /F /T /PID $proc.Id 2>&1 | Out-Null
+                Stop-ProcessTreeSafe $proc
                 break
             }
             $promptElapsed = ((Get-Date) - $promptBefore).TotalSeconds
-            if ($promptElapsed -gt 1) {
-                $lastChange = $lastChange.AddSeconds($promptElapsed)
-            }
+            if ($promptElapsed -gt 1) { $lastChange = $lastChange.AddSeconds($promptElapsed) }
+
             $now = Get-Date
             $elapsed = [int]($now - $start).TotalSeconds
-            $liveTxt = ''
-            if (Test-Path $outFile) {
-                $sz = (Get-Item $outFile).Length
-                if ($sz -ne $lastSize) {
-                    $lastSize = $sz
-                    $lastChange = $now
+            $newData = $false
+            if (Test-Path -LiteralPath $outFile) {
+                $sz = (Get-Item -LiteralPath $outFile -ErrorAction SilentlyContinue).Length
+                if ($sz -gt $lastOffset) {
+                    $fs = $null
+                    try {
+                        $fs = New-Object System.IO.FileStream($outFile, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+                        [void]$fs.Seek($lastOffset, [System.IO.SeekOrigin]::Begin)
+                        $toRead = [int]($sz - $lastOffset)
+                        $buf = New-Object byte[] $toRead
+                        $read = $fs.Read($buf, 0, $toRead)
+                        if ($read -gt 0) {
+                            [void]$accumulated.Append($script:Utf8NoBom.GetString($buf, 0, $read))
+                            $lastOffset += $read
+                            $lastChange = $now
+                            $newData = $true
+                        }
+                    } catch {} finally {
+                        if ($null -ne $fs) { $fs.Dispose() }
+                    }
                 }
-                $liveTxt = Get-Content $outFile -Raw -ErrorAction SilentlyContinue
             }
+
             $stale = [int]($now - $lastChange).TotalSeconds
-            $iterDone = Get-CompletedIterCount $liveTxt $testName
-
-            if ($liveTxt -match 'Exception|Error\(s\)|Failed|Coefficient|mismatch') {
-                $killReason = 'YC_ERROR_DETECTED'
-                & taskkill.exe /F /T /PID $proc.Id 2>&1 | Out-Null
-                break
+            $fullTxt = if ($newData) { $accumulated.ToString() } else { '' }
+            $iterDone = if ($newData) { Get-CompletedIterCount -Text $fullTxt -TestName $TestName } else { $lastIterDone }
+            if ($newData) {
+                $lastIterDone = $iterDone
+                $liveErrs = @(Find-YcStressErrors -Text $fullTxt)
+                if ($liveErrs.Count -gt 0) {
+                    $killReason = 'YC_ERROR_DETECTED'
+                    Stop-ProcessTreeSafe $proc
+                    break
+                }
             }
 
-            if ($tick % 5 -eq 0 -or $iterDone -ge $targetIters) {
+            if ($tick % 5 -eq 0 -or $iterDone -ge $TargetIters) {
                 $wheaLive = Get-WheaCount $start
                 $wheaText = if ($null -eq $wheaLive) { 'N/A' } else { "$wheaLive" }
-                Write-Host ("`r  [试错 $testName] 耗时 $(Format-TimeSpanSec $elapsed) | 完整迭代: $iterDone/$targetIters | 心跳间隔: ${stale}s/${heartbeatSec}s | WHEA: $wheaText | 按 Ctrl+C/Q 可中止   ") -NoNewline -ForegroundColor DarkGray
+                # Compact <=76 col line to avoid wrapping in 80-col conhost
+                Write-Host ("`r[$TestName] $(Format-TimeSpanSec $elapsed) | 迭代:$iterDone/$TargetIters | 心跳:${stale}s/${HeartbeatSec}s | WHEA:$wheaText | Ctrl+C/Q中止   ") -NoNewline -ForegroundColor DarkGray
                 if ($null -ne $wheaLive -and $wheaLive -gt 0) {
                     $killReason = "WHEA_LIVE (count=$wheaLive at t=${elapsed}s)"
-                    & taskkill.exe /F /T /PID $proc.Id 2>&1 | Out-Null
+                    Stop-ProcessTreeSafe $proc
                     break
                 }
-                if ($iterDone -ge $targetIters) {
+                if ($iterDone -ge $TargetIters) {
                     $reachedTarget = $true
-                    & taskkill.exe /F /T /PID $proc.Id 2>&1 | Out-Null
+                    Stop-ProcessTreeSafe $proc
                     break
                 }
             }
 
-            if ($stale -ge $heartbeatSec) {
+            if ($stale -ge $HeartbeatSec) {
                 $killReason = "HEARTBEAT_HANG (no output for ${stale}s at t=${elapsed}s)"
-                & taskkill.exe /F /T /PID $proc.Id 2>&1 | Out-Null
+                Stop-ProcessTreeSafe $proc
                 break
             }
             if ($elapsed -ge $hardMaxSec) {
                 $killReason = "HARD_TIMEOUT (${elapsed}s)"
-                & taskkill.exe /F /T /PID $proc.Id 2>&1 | Out-Null
+                Stop-ProcessTreeSafe $proc
                 break
             }
         }
         Write-Host ''
 
-        Start-Sleep -Milliseconds 500
+        Start-Sleep -Milliseconds 300
         $elapsed = [int]((Get-Date) - $start).TotalSeconds
         if ($userAborted) {
-            Write-SyncLog ("PHASE1_ABORTED Round=$round Test=$testName Elapsed=${elapsed}s (用户主动中止，未改动 CO) | " + (Format-CO $co)) ([ConsoleColor]::Yellow)
+            Write-SyncLog ("PHASE1_ABORTED Round=$Round Test=$TestName Elapsed=${elapsed}s (用户主动中止，未改动 CO) | " + (Format-CO $CO)) ([ConsoleColor]::Yellow)
             return 'ABORTED'
         }
         $whea = Get-WheaCount $start
         $wheaLog = if ($null -eq $whea) { 'N/A' } else { "$whea" }
         $wheaBad = ($null -ne $whea -and $whea -gt 0)
-        $txt = if (Test-Path $outFile) { Get-Content $outFile -Raw -ErrorAction SilentlyContinue } else { '' }
-        $errLines = @($txt -split "`r?`n" | Where-Object { $_ -match 'Exception|Error\(s\)|Failed|Coefficient|mismatch' } | Select-Object -First 4)
-        $completedIters = Get-CompletedIterCount $txt $testName
+        $txt = if (Test-Path -LiteralPath $outFile) { [System.IO.File]::ReadAllText($outFile, $script:Utf8NoBom) } else { '' }
+        $errOut = if (Test-Path -LiteralPath $errFile) { [System.IO.File]::ReadAllText($errFile, $script:Utf8NoBom).Trim() } else { '' }
+        $errLines = @(Find-YcStressErrors -Text $txt)
+        $completedIters = Get-CompletedIterCount -Text $txt -TestName $TestName
         $speeds = @($txt -split "`r?`n" | Where-Object { $_ -match 'Test Speed:' } | ForEach-Object { $_.Trim() })
         $speedNote = if ($speeds.Count -gt 0) { $speeds[-1] } else { 'N/A' }
 
-        $passed = ($reachedTarget -or $completedIters -ge $targetIters) -and (-not $killReason) -and ($errLines.Count -eq 0) -and (-not $wheaBad)
+        $passed = ($reachedTarget -or $completedIters -ge $TargetIters) -and (-not $killReason) -and ($errLines.Count -eq 0) -and (-not $wheaBad)
         if ($passed) {
-            Write-SyncLog ("PHASE1_PASS Round=$round Elapsed=${elapsed}s Iters=$completedIters/$targetIters WHEA=$wheaLog | Speed=[$speedNote] (info only) | " + (Format-CO $co)) ([ConsoleColor]::Green)
+            Write-SyncLog ("PHASE1_PASS Round=$Round Elapsed=${elapsed}s Iters=$completedIters/$TargetIters WHEA=$wheaLog | Speed=[$speedNote] (info only) | " + (Format-CO $CO)) ([ConsoleColor]::Green)
             return 'PASS'
         } else {
-            $detail = if ($killReason -and $killReason -ne 'YC_ERROR_DETECTED') { $killReason } elseif ($errLines.Count -gt 0) { $errLines -join ' | ' } elseif ($wheaBad) { "WHEA=$whea" } else { "ExitedEarly(${elapsed}s,Iters=$completedIters/$targetIters)" }
-            Write-SyncLog ("PHASE1_FAIL Round=$round Elapsed=${elapsed}s Iters=$completedIters/$targetIters WHEA=$wheaLog | Reason=$detail | Speed=[$speedNote] | " + (Format-CO $co)) ([ConsoleColor]::Red)
-            Write-CrashLog ("PHASE1_FAIL Test=$testName Fmax=${fmaxMHz}MHz Reason=$detail | " + (Format-CO $co)) $runId
+            $detail = if ($killReason -and $killReason -ne 'YC_ERROR_DETECTED') { $killReason } elseif ($errLines.Count -gt 0) { $errLines -join ' | ' } elseif ($wheaBad) { "WHEA=$whea" } elseif ($errOut) { "STDERR: $errOut" } else { "ExitedEarly(${elapsed}s,Iters=$completedIters/$TargetIters)" }
+            Write-SyncLog ("PHASE1_FAIL Round=$Round Elapsed=${elapsed}s Iters=$completedIters/$TargetIters WHEA=$wheaLog | Reason=$detail | Speed=[$speedNote] | " + (Format-CO $CO)) ([ConsoleColor]::Red)
+            Write-CrashLog ("PHASE1_FAIL Test=$TestName Fmax=${FmaxMHz}MHz Reason=$detail | " + (Format-CO $CO)) $runId
             return 'FAIL'
         }
     } finally {
         Set-CtrlCIntercept $false
-        if ($proc -and -not $proc.HasExited) {
-            & taskkill.exe /F /T /PID $proc.Id 2>&1 | Out-Null
-        }
+        Stop-ProcessTreeSafe $proc
+        if ($null -ne $proc) { try { $proc.Dispose() } catch {} }
         Clear-ActiveRun $runId
     }
 }
 
-# --- 8. Phase 2 Runner: AIDA64 Business CPU+FPU+Cache with 3x Error Detection ---
-function Check-AidaUiFailure([int]$pidVal) {
+# --- 9. Phase 2 Runner: AIDA64 Business CPU+FPU+Cache (GetSystemTimes + Targeted UIA + Safe Ownership) ---
+function Check-AidaUiFailure {
+    param([int]$PidVal)
+    if (-not $script:UiaAvailable) { return $null }
     try {
-        $cond = New-Object System.Windows.Automation.PropertyCondition(
-            [System.Windows.Automation.AutomationElement]::ProcessIdProperty, $pidVal
-        )
-        $wins = [System.Windows.Automation.AutomationElement]::RootElement.FindAll(
-            [System.Windows.Automation.TreeScope]::Children, $cond
+        $pidCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ProcessIdProperty, $PidVal)
+        $wins = [System.Windows.Automation.AutomationElement]::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children, $pidCond)
+        $typeCond = New-Object System.Windows.Automation.OrCondition(
+            (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Text)),
+            (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::TitleBar))
         )
         foreach ($w in $wins) {
-            $texts = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+            if (Test-AidaErrorText $w.Current.Name) { return $w.Current.Name }
+            $texts = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $typeCond)
             foreach ($el in $texts) {
                 $n = $el.Current.Name
-                if ($n -and ($n -match 'Hardware failure|failure detected|Warning:\s+Hardware')) {
-                    return $n
-                }
+                if (Test-AidaErrorText $n) { return $n }
             }
         }
     } catch {}
     return $null
 }
 
-function Run-AidaFinal([int]$round, [int]$fmaxMHz, [int[]]$co, [int]$durationMin) {
+function Run-AidaFinal {
+    param([int]$Round, [int]$FmaxMHz, [int[]]$CO, [int]$DurationMin)
+    $existingAida = @(Get-Process -Name 'aida64' -ErrorAction SilentlyContinue)
+    if ($existingAida.Count -gt 0) {
+        if ($script:IsInteractiveConsole) {
+            Write-Host '  [提示] 检测到 AIDA64 当前已在运行。' -ForegroundColor Yellow
+            $killAns = (Read-SafeLine '  是否关闭现有 AIDA64 并启动终测？(Y=关闭并继续 / 回车=取消)').ToUpperInvariant()
+            if ($killAns -ne 'Y') { return 'ABORTED' }
+        }
+        Stop-Process -Name 'aida64' -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 1
+    }
+
+    if (-not $script:AidaIsAutomationCapable) {
+        Write-SyncLog "AIDA64_WARN: 当前版本为 [$($script:AidaProductLabel)]，非 Business/Engineer 版可能忽略 /SST 命令行参数导致假通过！" ([ConsoleColor]::Yellow)
+    }
+
     $runId = New-RunId
-    $durationSec = $durationMin * 60
-    Stop-Process -Name 'aida64' -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Seconds 1
-
-    Set-CtrlCIntercept $true
-    Clear-PendingKeys
-    Set-ActiveRun -RunId $runId -Stage 'PHASE2' -TestName 'AIDA64' -FmaxMHz $fmaxMHz -CO $co -Round $round
-    Write-SyncLog ("PHASE2_FINAL_START Round=$round Test=AIDA64(CPU+FPU+Cache) Fmax=${fmaxMHz}MHz Duration=${durationMin}m | " + (Format-CO $co)) ([ConsoleColor]::Magenta)
-
+    $durationSec = $DurationMin * 60
     $start = Get-Date
+    $proc = $null
     $lowLoadStreak = 0
     $failReason = $null
     $userAborted = $false
     $tick = 0
+    $lastWheaCheck = Get-Date
+
+    Set-CtrlCIntercept $true
+    Clear-PendingKeys
+    Set-ActiveRun -RunId $runId -Stage 'PHASE2' -TestName 'AIDA64' -FmaxMHz $FmaxMHz -CO $CO -Round $Round -DurableFlush $true
+    Write-SyncLog ("PHASE2_FINAL_START Round=$Round Test=AIDA64(CPU+FPU+Cache) Fmax=${FmaxMHz}MHz Duration=${DurationMin}m | " + (Format-CO $CO)) ([ConsoleColor]::Magenta)
 
     try {
-        $proc = Start-Process -FilePath $AidaExe -ArgumentList "/SST CPU,FPU,Cache /SSTDUR $durationMin /SSTDELAY 2" `
+        $proc = Start-Process -FilePath $AidaExe -ArgumentList "/SST CPU,FPU,Cache /SSTDUR $DurationMin /SSTDELAY 2" `
             -WorkingDirectory (Split-Path $AidaExe) -PassThru
+        $script:AidaLaunchedByTool = $true
 
-        # Ramp-up grace while staying responsive to Ctrl+C/Q
+        [NativeCpuLoad]::Prime()
         for ($g = 0; $g -lt 8; $g++) {
             if (Test-UserAbortRequested 'AIDA64 三项终测') { $userAborted = $true; break }
             Start-Sleep -Seconds 2
@@ -1233,44 +1308,44 @@ function Run-AidaFinal([int]$round, [int]$fmaxMHz, [int[]]$co, [int]$durationMin
             $elapsed = [int]((Get-Date) - $start).TotalSeconds
             if ($elapsed -ge $durationSec) { break }
 
-            if (Test-UserAbortRequested 'AIDA64 三项终测') {
-                $userAborted = $true
-                break
-            }
-
+            if (Test-UserAbortRequested 'AIDA64 三项终测') { $userAborted = $true; break }
             if ($proc.HasExited) {
                 $failReason = "AIDA64_EXITED_EARLY (at t=${elapsed}s, Exit=$($proc.ExitCode))"
                 break
             }
 
-            $whea = Get-WheaCount $start
-            $wheaText = if ($null -eq $whea) { 'N/A' } else { "$whea" }
-            if ($null -ne $whea -and $whea -gt 0) {
-                $failReason = "WHEA_DETECTED (count=$whea at t=${elapsed}s)"
-                break
-            }
-
-            $cpuLoad = 100.0
-            try {
-                $cpuLoad = (Get-Counter '\Processor(_Total)\% Processor Time' -ErrorAction Stop).CounterSamples[0].CookedValue
-            } catch {}
-
-            $tick++
-            if ($tick % 5 -eq 0) {
-                Write-Host ("`r  [终测 AIDA64三项] 进度 $(Format-TimeSpanSec $elapsed)/$(Format-TimeSpanSec $durationSec) | CPU占用: {0:N1}% | WHEA: $wheaText | 按 Ctrl+C/Q 可中止   " -f $cpuLoad) -NoNewline -ForegroundColor DarkGray
-            }
-
-            if ($cpuLoad -lt 30.0 -and $elapsed -lt ($durationSec - 20)) {
-                $lowLoadStreak++
-                if ($lowLoadStreak -ge 7) {
-                    $failReason = ("AIDA64_STRESS_STOPPED (CPU load dropped to {0:N1}% for 15s at t={1}s - Hardware Failure)" -f $cpuLoad, $elapsed)
+            $now = Get-Date
+            $whea = $null
+            if (($now - $lastWheaCheck).TotalSeconds -ge 12) {
+                $lastWheaCheck = $now
+                $whea = Get-WheaCount $start
+                if ($null -ne $whea -and $whea -gt 0) {
+                    $failReason = "WHEA_DETECTED (count=$whea at t=${elapsed}s)"
                     break
                 }
-            } else {
+            }
+            $wheaText = if (-not $script:EventLogAvailable) { 'N/A' } elseif ($null -eq $whea) { '-' } else { "$whea" }
+
+            $cpuLoad = [NativeCpuLoad]::SamplePercent()
+            $cpuLoadText = if ($cpuLoad -lt 0) { 'N/A' } else { (Format-InvariantDouble $cpuLoad 1) + '%' }
+
+            $tick++
+            if ($tick % 3 -eq 0) {
+                # Compact <=76 col progress line
+                Write-Host ("`r[AIDA64] $(Format-TimeSpanSec $elapsed)/$(Format-TimeSpanSec $durationSec) | CPU:$cpuLoadText | WHEA:$wheaText | Ctrl+C/Q中止   ") -NoNewline -ForegroundColor DarkGray
+            }
+
+            if ($cpuLoad -ge 0 -and $cpuLoad -lt 30.0 -and $elapsed -lt ($durationSec - 20)) {
+                $lowLoadStreak++
+                if ($lowLoadStreak -ge 7) {
+                    $failReason = "AIDA64_STRESS_STOPPED (CPU load $cpuLoadText for ~14s at t=${elapsed}s)"
+                    break
+                }
+            } elseif ($cpuLoad -ge 30.0) {
                 $lowLoadStreak = 0
             }
 
-            if ($tick % 7 -eq 0) {
+            if ($tick % 10 -eq 0) {
                 $uiErr = Check-AidaUiFailure $proc.Id
                 if ($uiErr) {
                     $failReason = "AIDA64_UI_FAILURE ($uiErr at t=${elapsed}s)"
@@ -1284,11 +1359,10 @@ function Run-AidaFinal([int]$round, [int]$fmaxMHz, [int[]]$co, [int]$durationMin
 
         $finalElapsed = [int]((Get-Date) - $start).TotalSeconds
         if ($userAborted) {
-            Stop-Process -Name 'aida64' -Force -ErrorAction SilentlyContinue
-            Start-Sleep -Seconds 1
-            Write-SyncLog ("PHASE2_FINAL_ABORTED Round=$round Elapsed=${finalElapsed}s (用户主动中止，未改动 CO) | " + (Format-CO $co)) ([ConsoleColor]::Yellow)
+            Write-SyncLog ("PHASE2_FINAL_ABORTED Round=$Round Elapsed=${finalElapsed}s (用户主动中止，未改动 CO) | " + (Format-CO $CO)) ([ConsoleColor]::Yellow)
             return 'ABORTED'
         }
+
         $finalWhea = Get-WheaCount $start
         $wheaLog = if ($null -eq $finalWhea) { 'N/A' } else { "$finalWhea" }
         if (-not $failReason -and $null -ne $finalWhea -and $finalWhea -gt 0) { $failReason = "WHEA_DETECTED (count=$finalWhea)" }
@@ -1297,101 +1371,97 @@ function Run-AidaFinal([int]$round, [int]$fmaxMHz, [int[]]$co, [int]$durationMin
             if ($uiErr) { $failReason = "AIDA64_UI_FAILURE ($uiErr)" }
         }
 
-        Stop-Process -Name 'aida64' -Force -ErrorAction SilentlyContinue
-        Start-Sleep -Seconds 1
-
         if (-not $failReason) {
-            Write-SyncLog ("PHASE2_FINAL_PASS Round=$round Elapsed=${finalElapsed}s WHEA=$wheaLog | " + (Format-CO $co)) ([ConsoleColor]::Green)
+            Write-SyncLog ("PHASE2_FINAL_PASS Round=$Round Elapsed=${finalElapsed}s WHEA=$wheaLog | " + (Format-CO $CO)) ([ConsoleColor]::Green)
             return 'PASS'
         } else {
-            Write-SyncLog ("PHASE2_FINAL_FAIL Round=$round Elapsed=${finalElapsed}s WHEA=$wheaLog | Reason=$failReason | " + (Format-CO $co)) ([ConsoleColor]::Red)
-            Write-CrashLog ("PHASE2_FINAL_FAIL AIDA64 Fmax=${fmaxMHz}MHz Reason=$failReason | " + (Format-CO $co)) $runId
+            Write-SyncLog ("PHASE2_FINAL_FAIL Round=$Round Elapsed=${finalElapsed}s WHEA=$wheaLog | Reason=$failReason | " + (Format-CO $CO)) ([ConsoleColor]::Red)
+            Write-CrashLog ("PHASE2_FINAL_FAIL AIDA64 Fmax=${FmaxMHz}MHz Reason=$failReason | " + (Format-CO $CO)) $runId
             return 'FAIL'
         }
     } finally {
         Set-CtrlCIntercept $false
-        Stop-Process -Name 'aida64' -Force -ErrorAction SilentlyContinue
+        if ($script:AidaLaunchedByTool) {
+            Stop-ProcessTreeSafe $proc
+            $script:AidaLaunchedByTool = $false
+        }
+        if ($null -ne $proc) { try { $proc.Dispose() } catch {} }
         Clear-ActiveRun $runId
     }
 }
 
-# --- 9. Chinese UI Formatters & Interactive Pickers ---
-function Format-StatusCn([string]$status) {
-    switch -Regex ($status) {
-        '^ALIGNED_BASE$'        { return '初始对齐基线' }
-        '^FINAL_STABLE$'        { return '终测已通过' }
-        '^FAIL_AIDA64_FREEZE$'  { return '终测硬冻屏' }
-        '^FAIL_(.+)_FREEZE$'    { return ($Matches[1] + ' 硬冻屏') }
-        '^PASS_(.+)$'           { return ($Matches[1] + ' 初筛通过') }
-        '^FAIL_AIDA64$'         { return '终测未通过' }
-        '^FAIL_(.+)$'           { return ($Matches[1] + ' 初筛未通过') }
-        default                 { return $status }
-    }
-}
-
-function Format-ProfileNameCn([string]$fileName) {
-    $base = [System.IO.Path]::GetFileNameWithoutExtension($fileName)
-    switch -Regex ($base) {
-        '^aligned_base$'   { return "初始对齐基线 ($base)" }
-        '^best_screened$'  { return "初筛最深安全值 ($base)" }
-        '^last_applied$'   { return "上次已应用 ($base)" }
-        '^stable_(.+)$'    { return "终测稳定快照 ($base)" }
-        default            { return $base }
-    }
-}
-
-function Format-NoteCn([string]$note) {
-    if ([string]::IsNullOrWhiteSpace($note)) { return '' }
-    if ($note -match '^Aligned to Core(\d+)=(-?\d+) V_ref=([\d\.]+V)$') {
-        return "以最差核 C$($Matches[1])=$($Matches[2]) 为基准对齐（基准电压 $($Matches[3])）"
-    }
-    if ($note -match '^Worst=C(\d+) V_ref=([\d\.]+V)$') {
-        return "最差核 C$($Matches[1])，基准电压 $($Matches[2])"
-    }
-    if ($note -match '^Last SMU applied$') { return '最近一次写入 CPU 的参数' }
-    if ($note -match '^Last Fmax applied$') { return '最近一次调整目标频率时的参数' }
-    if ($note -match '^Round\s+(\d+)\b') { return "第 $($Matches[1]) 轮，已通过测试" }
-    if ($note -match '^PASSED AIDA64\s+(\d+)m$') { return "已通过 AIDA64 三项 $($Matches[1]) 分钟终测" }
-    if ($note -match '^Best PASS_(\S+)') { return "$($Matches[1]) 最深已通过测试" }
-    return $note
-}
-
-function Read-IntInRange([string]$prompt, [int]$minVal, [int]$maxVal, [switch]$AllowEmpty) {
+# --- 10. Interactive Input Helpers & Pickers ---
+function Read-IntInRange {
+    param([string]$Prompt, [int]$MinVal, [int]$MaxVal, [switch]$AllowEmpty)
     while ($true) {
-        $raw = (Read-Host $prompt).Trim()
+        $raw = Read-SafeLine $Prompt
         if ($AllowEmpty -and $raw -eq '') { return $null }
         $parsed = 0
-        if ([int]::TryParse($raw, [ref]$parsed) -and $parsed -ge $minVal -and $parsed -le $maxVal) {
+        if ((Test-StrictIntValue $raw ([ref]$parsed)) -and $parsed -ge $MinVal -and $parsed -le $MaxVal) {
             return $parsed
         }
-        Write-Host "  输入无效，请输入 $minVal 到 $maxVal 之间的整数$(if($AllowEmpty){'（或直接回车）'})。" -ForegroundColor Red
+        Write-Host "  输入无效，请输入 $MinVal 到 $MaxVal 之间的整数$(if($AllowEmpty){'（或直接回车）'})。" -ForegroundColor Red
     }
 }
 
-function Select-ProfileInteractive([int]$curFmax, [int[]]$curCO) {
+function Read-ScreenTestChoice {
+    param([string]$DefaultTest = 'BKT')
+    $valid = (Get-ValidScreenTests) -join ' / '
+    while ($true) {
+        $raw = Read-SafeLine "3) 试错项目 ($valid) [默认 $DefaultTest]"
+        if ($raw -eq '') { return $DefaultTest }
+        $canon = Resolve-CanonicalScreenTest $raw
+        if ($null -ne $canon) { return $canon }
+        Write-Host "  无效测试项，请输入: $valid" -ForegroundColor Red
+    }
+}
+
+function Read-AlignOptions {
+    param([int]$TargetFmax)
+    $recPark = Get-RecommendedSafeParkCO -Records (Get-AllHistoryRecords) -TargetFmax $TargetFmax -DefaultParkCO $ParkCO -CoreCount $script:CoreCount
+    $inBase = Read-IntInRange "  最差核基准 CO [回车=$BaseWorstCO, 范围 -40~0]" -40 0 -AllowEmpty
+    $baseW = if ($null -eq $inBase) { $BaseWorstCO } else { [int]$inBase }
+    $inPark = Read-IntInRange "  对齐期其余核压低值 parkCO [回车=$recPark, 范围 -45~-5]" -45 -5 -AllowEmpty
+    $pk = if ($null -eq $inPark) { $recPark } else { [int]$inPark }
+    if ($pk -gt $baseW) { $pk = $baseW }
+    return [pscustomobject]@{ BaseWorstCO = $baseW; ParkCO = $pk }
+}
+
+function Confirm-FmaxSync {
+    param($Cpu, [int]$CurrentFmax, [int]$SelectedFmax, [switch]$ApplyImmediately)
+    if ($SelectedFmax -le 0 -or $SelectedFmax -eq $CurrentFmax) { return 0 }
+    $syncF = (Read-SafeLine "  所选方案目标频率为 $SelectedFmax MHz，与当前 $CurrentFmax MHz 不同。同步切换目标频率？(Y=同步 / 回车=仅用 CO)").ToUpperInvariant()
+    if ($syncF -eq 'Y') {
+        if ($ApplyImmediately) { [void](Set-FMaxVerified $Cpu ([uint32]$SelectedFmax)) }
+        return $SelectedFmax
+    }
+    return 0
+}
+
+function Select-ProfileInteractive {
+    param([int]$CurFmax, [int[]]$CurCO)
     $onlyCurrentFmax = $false
     while ($true) {
         $items = @()
-
-        # 1) Saved JSON snapshots (exclude any sentinel/pending files)
-        $pFiles = @(Get-ChildItem -Path $profileDir -Filter '*.json' -ErrorAction SilentlyContinue |
-            Where-Object { $_.BaseName -notmatch '^(active_run|pending_)' } |
+        $pFiles = @(Get-ChildItem -LiteralPath $profileDir -Filter '*.json' -ErrorAction SilentlyContinue |
+            Where-Object { $_.BaseName -notmatch '^(active_run|pending_)$' -and $_.BaseName -notmatch '^(active_run|pending_)[0-9a-fA-F_]+$' } |
             Sort-Object LastWriteTime -Descending)
         foreach ($pf in $pFiles) {
             try {
-                $d = Get-Content -Path $pf.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
-                if (-not (Test-ValidCO $d.co)) {
-                    Write-Host ("  [跳过损坏或越界方案] " + $pf.Name) -ForegroundColor DarkYellow
+                $raw = Get-Content -LiteralPath $pf.FullName -Raw -Encoding UTF8
+                $d = $raw.TrimStart([char]0xFEFF) | ConvertFrom-Json
+                if (-not (Test-TuningCO -CO $d.co -ExpectedCount $script:CoreCount -MinCO $script:MinCOBound -MaxCO $script:MaxCOBound)) {
+                    Write-Host ("  [跳过不匹配/越界方案] " + $pf.Name) -ForegroundColor DarkYellow
                     continue
                 }
                 $fm = [int]$d.fmax_mhz
-                if ($onlyCurrentFmax -and $fm -ne $curFmax) { continue }
+                if ($onlyCurrentFmax -and $fm -ne $CurFmax) { continue }
                 $items += [pscustomobject]@{
                     Group   = '已保存方案'
                     Label   = (Format-ProfileNameCn $pf.Name)
                     Source  = "已保存方案 · $(Format-ProfileNameCn $pf.Name)"
                     FmaxMHz = $fm
-                    CO      = [int[]]@($d.co | ForEach-Object { [int]$_ })
+                    CO      = (ConvertTo-IntArray $d.co)
                     Time    = [string]$d.timestamp
                     Note    = (Format-NoteCn ([string]$d.note))
                 }
@@ -1400,13 +1470,14 @@ function Select-ProfileInteractive([int]$curFmax, [int[]]$curCO) {
             }
         }
 
-        # 2) Historical passed records from authoritative journal/CSV (latest 10, newest first)
-        $histRows = @(Get-AllHistoryRecords | Where-Object { $_.status -match '^(PASS_|FINAL_STABLE$)' })
+        $histRows = @(Get-AllHistoryRecords | Where-Object {
+            $_.status -match '^(PASS_|FINAL_STABLE$)' -and (Test-TuningCO -CO $_.co -ExpectedCount $script:CoreCount -MinCO $script:MinCOBound -MaxCO $script:MaxCOBound)
+        })
         [Array]::Reverse($histRows)
         $taken = 0
         foreach ($r in $histRows) {
             if ($taken -ge 10) { break }
-            if ($onlyCurrentFmax -and $r.fmax_mhz -ne $curFmax) { continue }
+            if ($onlyCurrentFmax -and $r.fmax_mhz -ne $CurFmax) { continue }
             $stCn = Format-StatusCn $r.status
             $items += [pscustomobject]@{
                 Group   = '历史通过记录'
@@ -1422,485 +1493,523 @@ function Select-ProfileInteractive([int]$curFmax, [int[]]$curCO) {
 
         Write-Host ''
         Write-Host '================ 选择已保存的 CO 方案 ================' -ForegroundColor Cyan
-        Write-Host ("当前硬件: 目标频率 ${curFmax} MHz | 当前 CO: " + (Format-CO $curCO)) -ForegroundColor DarkGray
+        Write-Host ("当前: ${CurFmax} MHz | " + (Format-CO $CurCO)) -ForegroundColor DarkGray
         Write-Host '------------------------------------------------------'
-
         if ($items.Count -eq 0) {
-            Write-Host ($(if($onlyCurrentFmax){"未找到 ${curFmax} MHz 的方案记录，可按 F 显示全部。"}else{'profile\ 目录下暂无已保存或历史通过方案。'})) -ForegroundColor Yellow
+            Write-Host ($(if($onlyCurrentFmax){"未找到 ${CurFmax} MHz 的方案，按 F 显示全部。"}else{'profile\ 目录下暂无可用方案。'})) -ForegroundColor Yellow
         } else {
             $lastGroup = ''
             for ($idx = 0; $idx -lt $items.Count; $idx++) {
                 $it = $items[$idx]
                 if ($it.Group -ne $lastGroup) {
                     $lastGroup = $it.Group
-                    if ($lastGroup -eq '历史通过记录') {
-                        Write-Host ''
-                        Write-Host '【历史通过记录（按时间倒序，最多显示最近 10 条）】' -ForegroundColor White
-                    } else {
-                        Write-Host '【已保存方案】' -ForegroundColor White
-                    }
+                    if ($lastGroup -eq '历史通过记录') { Write-Host ''; Write-Host '【历史通过记录（最近 10 条）】' -ForegroundColor White }
+                    else { Write-Host '【已保存方案】' -ForegroundColor White }
                 }
                 Write-Host ("  [{0}] {1} | {2} MHz | {3}" -f ($idx + 1), $it.Label, $it.FmaxMHz, (Format-CO $it.CO))
                 Write-Host ("      时间: {0} | 说明: {1}" -f $it.Time, $it.Note) -ForegroundColor DarkGray
             }
         }
-
         Write-Host '------------------------------------------------------'
-        $filterTip = if ($onlyCurrentFmax) { '[F] 显示全部频率' } else { "[F] 仅看当前频率(${curFmax} MHz)" }
-        $pick = (Read-Host "操作: 输入编号 [1-$($items.Count)] 预览并选中 | $filterTip | [回车] 返回上一级").Trim()
-
+        $filterTip = if ($onlyCurrentFmax) { '[F] 显示全部频率' } else { "[F] 仅看 ${CurFmax} MHz" }
+        $pick = Read-SafeLine "编号 [1-$($items.Count)] | $filterTip | [回车] 返回"
         if ($pick -eq '') { return $null }
-        if ($pick.ToUpperInvariant() -eq 'F') {
-            $onlyCurrentFmax = -not $onlyCurrentFmax
-            continue
-        }
+        if ($pick.ToUpperInvariant() -eq 'F') { $onlyCurrentFmax = -not $onlyCurrentFmax; continue }
         $pickIdx = 0
-        if ([int]::TryParse($pick, [ref]$pickIdx) -and $pickIdx -ge 1 -and $pickIdx -le $items.Count) {
+        if ((Test-StrictIntValue $pick ([ref]$pickIdx)) -and $pickIdx -ge 1 -and $pickIdx -le $items.Count) {
             $chosen = $items[$pickIdx - 1]
-            $fmaxTip = if ($chosen.FmaxMHz -eq $curFmax) { "$($chosen.FmaxMHz) MHz（与当前一致）" } else { "$($chosen.FmaxMHz) MHz（与当前 ${curFmax} MHz 不同）" }
+            $fmaxTip = if ($chosen.FmaxMHz -eq $CurFmax) { "$($chosen.FmaxMHz) MHz（与当前一致）" } else { "$($chosen.FmaxMHz) MHz（与当前 ${CurFmax} MHz 不同）" }
             Write-Host ''
-            Write-Host ("--- 已选中方案 [$pickIdx] 预览 ---") -ForegroundColor Yellow
-            Write-Host ("  来源    : $($chosen.Source)（$($chosen.Time)）")
-            Write-Host ("  目标频率: $fmaxTip")
-            Write-Host ('  当前 CO : ' + (Format-CO $curCO))
+            Write-Host "--- 已选中方案 [$pickIdx] 预览 ---" -ForegroundColor Yellow
+            Write-Host "  来源    : $($chosen.Source)（$($chosen.Time)）"
+            Write-Host "  目标频率: $fmaxTip"
+            Write-Host ('  当前 CO : ' + (Format-CO $CurCO))
             Write-Host ('  选中 CO : ' + (Format-CO $chosen.CO)) -ForegroundColor Green
-            $confirm = (Read-Host '确认使用这组参数？(回车/Y=确认，N=重选)').Trim().ToUpperInvariant()
-            if ($confirm -eq '' -or $confirm -eq 'Y') {
-                return $chosen
-            }
+            $confirm = (Read-SafeLine '确认使用这组参数？(回车/Y=确认，N=重选)').ToUpperInvariant()
+            if ($confirm -eq '' -or $confirm -eq 'Y') { return $chosen }
         } else {
             Write-Host '  无效输入，请重新选择。' -ForegroundColor Red
         }
     }
 }
 
-function Select-COInteractive([int]$curFmax, [int[]]$curCO, [string]$title = '设置 CO 参数') {
+function Select-COInteractive {
+    param([int]$CurFmax, [int[]]$CurCO, [string]$Title = '设置 CO 参数')
+    $maxIdx = $script:CoreCount - 1
     while ($true) {
         Write-Host ''
-        Write-Host ("--- $title ---") -ForegroundColor Cyan
-        Write-Host ('  当前 CO: ' + (Format-CO $curCO)) -ForegroundColor DarkGray
+        Write-Host "--- $Title ---" -ForegroundColor Cyan
+        Write-Host ('  当前 CO: ' + (Format-CO $CurCO)) -ForegroundColor DarkGray
         Write-Host '  [1] 沿用当前 CO'
         Write-Host '  [2] 全部核心同步偏移（负数如 -2 = 加大负压；正数如 2 = 回调减压）'
-        Write-Host '  [3] 全部核心设为同一值（输入一个整数，范围 -50 ~ 0）'
-        Write-Host '  [4] 逐核顺着填 C0~C7（直接回车保留该核原值）'
+        Write-Host "  [3] 全部核心设为同一值（输入单个整数，范围 $($script:MinCOBound) ~ $($script:MaxCOBound)）"
+        Write-Host "  [4] 逐核顺着填 C0~C$maxIdx（直接回车保留该核原值）"
         Write-Host '  [5] 从 profile\ 选择已保存方案'
         Write-Host '  [0] 取消返回'
-        $mode = (Read-Host '请选择 [0-5，回车=1]').Trim()
+        $mode = Read-SafeLine '请选择 [0-5，回车=1]'
         if ($mode -eq '') { $mode = '1' }
 
         $candidate = $null
         switch ($mode) {
             '0' { return $null }
-            '1' { return [pscustomobject]@{ CO = [int[]]$curCO; FmaxMHz = $null } }
+            '1' { return [pscustomobject]@{ CO = [int[]]$CurCO; FmaxMHz = $null } }
             '2' {
                 $delta = Read-IntInRange '输入同步偏移量（例：-2 加大负压，2 回调减压，范围 -30~30）' -30 30
-                $candidate = [int[]]@(for ($i = 0; $i -lt 8; $i++) { [Math]::Max($MinCO, [Math]::Min($MaxCO, $curCO[$i] + $delta)) })
+                $candidate = [int[]]@(for ($i = 0; $i -lt $script:CoreCount; $i++) { [Math]::Max($script:MinCOBound, [Math]::Min($script:MaxCOBound, $CurCO[$i] + $delta)) })
             }
             '3' {
-                $val = Read-IntInRange '输入全核统一 CO 值（范围 -50~0，例：-20）' $MinCO $MaxCO
-                $candidate = [int[]]@(for ($i = 0; $i -lt 8; $i++) { $val })
+                $val = Read-IntInRange "输入全核统一 CO 值（范围 $($script:MinCOBound)~$($script:MaxCOBound)，例：-20）" $script:MinCOBound $script:MaxCOBound
+                $candidate = [int[]]@(for ($i = 0; $i -lt $script:CoreCount; $i++) { $val })
             }
             '4' {
-                Write-Host '  依次输入 C0~C7 的值（范围 -50~0，直接回车保留该核原值）：' -ForegroundColor DarkGray
-                $tmp = @()
-                for ($i = 0; $i -lt 8; $i++) {
-                    $v = Read-IntInRange ("    C$i [当前 $($curCO[$i])] 新值（回车保留）") $MinCO $MaxCO -AllowEmpty
-                    if ($null -eq $v) { $tmp += $curCO[$i] } else { $tmp += [int]$v }
+                Write-Host "  依次输入 C0~C$maxIdx 的值（范围 $($script:MinCOBound)~$($script:MaxCOBound)，直接回车保留原值）：" -ForegroundColor DarkGray
+                $tmp = New-Object System.Collections.Generic.List[int]
+                for ($i = 0; $i -lt $script:CoreCount; $i++) {
+                    $v = Read-IntInRange ("    C$i [当前 $($CurCO[$i])] 新值（回车保留）") $script:MinCOBound $script:MaxCOBound -AllowEmpty
+                    if ($null -eq $v) { [void]$tmp.Add($CurCO[$i]) } else { [void]$tmp.Add([int]$v) }
                 }
-                $candidate = [int[]]$tmp
+                $candidate = [int[]]$tmp.ToArray()
             }
             '5' {
-                $picked = Select-ProfileInteractive $curFmax $curCO
+                $picked = Select-ProfileInteractive -CurFmax $CurFmax -CurCO $CurCO
                 if ($null -eq $picked) { continue }
                 return [pscustomobject]@{ CO = [int[]]$picked.CO; FmaxMHz = [int]$picked.FmaxMHz }
             }
-            default {
-                Write-Host '  无效选项，请输入 0-5。' -ForegroundColor Red
-                continue
-            }
+            default { Write-Host '  无效选项，请输入 0-5。' -ForegroundColor Red; continue }
         }
 
         if ($null -ne $candidate) {
             Write-Host ''
             Write-Host '  预览修改结果:' -ForegroundColor Yellow
-            Write-Host ('    修改前: ' + (Format-CO $curCO))
+            Write-Host ('    修改前: ' + (Format-CO $CurCO))
             Write-Host ('    修改后: ' + (Format-CO $candidate)) -ForegroundColor Green
-            $ok = (Read-Host '  确认使用这组 CO？(回车/Y=确认，N=重选)').Trim().ToUpperInvariant()
-            if ($ok -eq '' -or $ok -eq 'Y') {
-                return [pscustomobject]@{ CO = $candidate; FmaxMHz = $null }
-            }
+            $ok = (Read-SafeLine '  确认使用这组 CO？(回车/Y=确认，N=重选)').ToUpperInvariant()
+            if ($ok -eq '' -or $ok -eq 'Y') { return [pscustomobject]@{ CO = $candidate; FmaxMHz = $null } }
         }
     }
 }
 
-function Parse-COInput([string]$inputStr, [int[]]$currentCO) {
-    $s = $inputStr.Trim()
-    if ($s -eq '') { return $currentCO }
-    if ($s -match '^[+-]\d+$') {
-        $delta = [int]$s
-        return [int[]]@(for ($i = 0; $i -lt 8; $i++) { [Math]::Max($MinCO, [Math]::Min($MaxCO, $currentCO[$i] + $delta)) })
-    }
-    $parts = @($s -split '[,\s]+' | Where-Object { $_ -ne '' } | ForEach-Object { [int]$_ })
-    if (Test-ValidCO $parts) { return [int[]]$parts }
-    throw '输入格式无效或超出 -50~0 范围。'
-}
-
-# --- 10. Two-Phase Stress Pipeline (Screen -> Final) ---
-function Invoke-AutoTunePipeline($cpu, [int[]]$initCO, [int]$targetMHz, [string]$sTest, [int]$sIters, [int]$fMin, [int]$stepVal) {
+# --- 11. Two-Phase Stress Pipeline ---
+function Invoke-AutoTunePipeline {
+    param($Cpu, [int[]]$InitCO, [int]$TargetMHz, [string]$STest, [int]$SIters, [int]$FMin, [int]$StepVal)
     [void][PowerKeepAwake]::SetThreadExecutionState([PowerKeepAwake]::ES_CONTINUOUS -bor [PowerKeepAwake]::ES_SYSTEM_REQUIRED)
     try {
-        $curFmax = $cpu.GetFMax()
-        $effectiveFmax = if ($targetMHz -gt 0) { $targetMHz } else { $curFmax }
+        $curFmax = $Cpu.GetFMax()
+        $effectiveFmax = if ($TargetMHz -gt 0) { $TargetMHz } else { $curFmax }
+        $canonTest = Resolve-CanonicalScreenTest $STest
+        if ($null -eq $canonTest) { throw "不支持的试错项目: $STest" }
+        $STest = $canonTest
 
-        # Pre-test freeze risk gate
-        $checkedCO = Confirm-FreezeRiskIfAny $effectiveFmax $initCO "${sTest} 初筛"
+        $checkedCO = Confirm-FreezeRiskIfAny -TargetFmax $effectiveFmax -TargetCO $InitCO -StageLabel "${STest} 初筛"
         if ($null -eq $checkedCO) {
             Write-SyncLog 'PIPELINE_CANCELLED_BY_FREEZE_WARNING' ([ConsoleColor]::Yellow)
             return
         }
-        $initCO = [int[]]$checkedCO
+        $InitCO = [int[]]$checkedCO
 
         Write-SyncLog '=============================================================='
-        Write-SyncLog ("START Stress Pipeline | Fmax=${curFmax}MHz | TargetFreq=${effectiveFmax}MHz | Screen=${sTest}(${sIters}iters,Heartbeat=${HeartbeatSec}s) | Final=AIDA64_CPU+FPU+Cache(${fMin}m) | Step=$stepVal") ([ConsoleColor]::White)
+        Write-SyncLog ("START Stress Pipeline | Cores=$($script:CoreCount) | Fmax=${curFmax}MHz | TargetFreq=${effectiveFmax}MHz | Screen=${STest}(${SIters}iters,Heartbeat=${HeartbeatSec}s) | Final=AIDA64(${FMin}m) | Step=$StepVal") ([ConsoleColor]::White)
 
-        if ($targetMHz -gt 0 -and $targetMHz -ne $curFmax) {
-            $curFmax = Set-FMaxVerified $cpu ([uint32]$targetMHz)
+        if ($TargetMHz -gt 0 -and $TargetMHz -ne $curFmax) {
+            $curFmax = Set-FMaxVerified $Cpu ([uint32]$TargetMHz)
         }
-
-        $curCO = Set-AllCOVerified $cpu $initCO
+        $curCO = Set-AllCOVerified $Cpu $InitCO
 
         $round = 0
         while ($true) {
             $round++
-            $res = Run-YcScreen -round $round -fmaxMHz $curFmax -co $curCO -testName $sTest -targetIters $sIters -heartbeatSec $HeartbeatSec
+            $res = Run-YcScreen -Round $round -FmaxMHz $curFmax -CO $curCO -TestName $STest -TargetIters $SIters -HeartbeatSec $HeartbeatSec
             if ($res -eq 'ABORTED') {
                 Write-SyncLog 'PIPELINE_ABORTED_BY_USER (保持当前 CO，返回主菜单)' ([ConsoleColor]::Yellow)
                 return
             }
             if ($res -ne 'PASS') {
-                Append-ProfileHistory -fmaxMHz $curFmax -co $curCO -status "FAIL_${sTest}" -note "第 $round 轮，未通过测试"
-                $nextCO = [int[]]@(for ($i = 0; $i -lt 8; $i++) { [Math]::Min($MaxCO, $curCO[$i] + $stepVal) })
-                Write-SyncLog ("Screen failed -> Backing off +$stepVal and entering Phase 2 (AIDA64 ${fMin}m Final Test)") ([ConsoleColor]::Yellow)
-                $curCO = Set-AllCOVerified $cpu $nextCO
+                Append-ProfileHistory -FmaxMHz $curFmax -CO $curCO -Status "FAIL_${STest}" -Note "第 $round 轮，未通过测试"
+                $nextCO = [int[]]@(for ($i = 0; $i -lt $script:CoreCount; $i++) { [Math]::Min($script:MaxCOBound, $curCO[$i] + $StepVal) })
+                Write-SyncLog "Screen failed -> Backing off +$StepVal and entering Phase 2 (AIDA64 ${FMin}m Final Test)" ([ConsoleColor]::Yellow)
+                $curCO = Set-AllCOVerified $Cpu $nextCO
                 break
             }
 
-            Append-ProfileHistory -fmaxMHz $curFmax -co $curCO -status "PASS_${sTest}" -note "第 $round 轮，已通过测试"
-            $blNow = Get-RecommendedBaseline $curFmax $sTest $stepVal
+            Append-ProfileHistory -FmaxMHz $curFmax -CO $curCO -Status "PASS_${STest}" -Note "第 $round 轮，已通过测试"
+            $blNow = Get-RecommendedBaseline -TargetFmax $curFmax -TestName $STest -StepVal $StepVal
             if ($blNow.HasBestPass -and (Get-COSum $curCO) -le (Get-COSum $blNow.BestPassCO)) {
-                Save-Profile -fileName 'best_screened.json' -fmaxMHz $curFmax -co $curCO -note "${sTest} 最深已通过测试"
+                Save-Profile -FileName 'best_screened.json' -FmaxMHz $curFmax -CO $curCO -Note "${STest} 最深已通过测试"
             }
 
             $wouldBreach = $false
-            $nextCO = @()
-            for ($i = 0; $i -lt 8; $i++) {
-                $v = $curCO[$i] - $stepVal
-                if ($v -lt $MinCO) { $wouldBreach = $true }
-                $nextCO += $v
+            $nextCO = New-Object System.Collections.Generic.List[int]
+            for ($i = 0; $i -lt $script:CoreCount; $i++) {
+                $v = $curCO[$i] - $StepVal
+                if ($v -lt $script:MinCOBound) { $wouldBreach = $true }
+                [void]$nextCO.Add($v)
             }
             if ($wouldBreach) {
-                Write-SyncLog ("Reached MinCO floor ($MinCO) -> Entering Phase 2 (AIDA64 ${fMin}m Final Test) on current CO") ([ConsoleColor]::Yellow)
+                Write-SyncLog "Reached MinCO floor ($($script:MinCOBound)) -> Entering Phase 2 (AIDA64 ${FMin}m Final Test)" ([ConsoleColor]::Yellow)
                 break
             }
-
-            # Stop auto-deepening before walking into a known hard freeze CO
-            $nextHazard = Find-FreezeHazard $curFmax ([int[]]$nextCO)
+            $nextArr = [int[]]$nextCO.ToArray()
+            $nextHazard = Find-FreezeHazard -TargetFmax $curFmax -TargetCO $nextArr
             if ($null -ne $nextHazard) {
-                Write-SyncLog ("AUTO_DEEPEN_STOP: 下一档 " + (Format-CO $nextCO) + " 命中历史硬冻屏记录 $($nextHazard.status) " + (Format-CO $nextHazard.co) + " -> 直接在当前安全档进入 AIDA64 ${fMin}m 终测。") ([ConsoleColor]::Yellow)
+                Write-SyncLog ("AUTO_DEEPEN_STOP: 下一档 " + (Format-CO $nextArr) + " 命中历史硬冻屏记录 $($nextHazard.status) -> 直接在当前安全档进入 AIDA64 ${FMin}m 终测。") ([ConsoleColor]::Yellow)
                 break
             }
-            $curCO = Set-AllCOVerified $cpu ([int[]]$nextCO)
+            $curCO = Set-AllCOVerified $Cpu $nextArr
         }
 
         $finalRound = 0
         while ($true) {
             $finalRound++
-            $res = Run-AidaFinal -round $finalRound -fmaxMHz $curFmax -co $curCO -durationMin $fMin
+            $res = Run-AidaFinal -Round $finalRound -FmaxMHz $curFmax -CO $curCO -DurationMin $FMin
             if ($res -eq 'ABORTED') {
                 Write-SyncLog 'PIPELINE_ABORTED_BY_USER (保持当前 CO，返回主菜单)' ([ConsoleColor]::Yellow)
                 return
             }
             if ($res -eq 'PASS') {
                 $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
-                Save-Profile -fileName "stable_${stamp}.json" -fmaxMHz $curFmax -co $curCO -note "已通过 AIDA64 三项 ${fMin} 分钟终测"
-                Append-ProfileHistory -fmaxMHz $curFmax -co $curCO -status 'FINAL_STABLE' -note "已通过 AIDA64 三项 ${fMin} 分钟终测"
+                Save-Profile -FileName "stable_${stamp}.json" -FmaxMHz $curFmax -CO $curCO -Note "已通过 AIDA64 三项 ${FMin} 分钟终测"
+                Append-ProfileHistory -FmaxMHz $curFmax -CO $curCO -Status 'FINAL_STABLE' -Note "已通过 AIDA64 三项 ${FMin} 分钟终测"
                 Write-SyncLog '================ CONVERGED! ALL TESTS PASSED ================' ([ConsoleColor]::Green)
                 Write-SyncLog ("FINAL Fmax: ${curFmax}MHz | FINAL STABLE CO (请抄进 BIOS): " + (Format-CO $curCO)) ([ConsoleColor]::Green)
-                Write-SyncLog ("已归档至 profile\stable_${stamp}.json 与 profile\history_profiles.csv") ([ConsoleColor]::Green)
+                Write-SyncLog "已归档至 profile\stable_${stamp}.json 与 profile\history_profiles.csv" ([ConsoleColor]::Green)
                 Write-SyncLog '=============================================================' ([ConsoleColor]::Green)
                 break
             }
 
-            Append-ProfileHistory -fmaxMHz $curFmax -co $curCO -status 'FAIL_AIDA64' -note "终测第 $finalRound 轮，未通过测试"
-            if (($curCO | Where-Object { $_ -lt $MaxCO }).Count -eq 0) {
+            Append-ProfileHistory -FmaxMHz $curFmax -CO $curCO -Status 'FAIL_AIDA64' -Note "终测第 $finalRound 轮，未通过测试"
+            if ((@($curCO | Where-Object { $_ -lt $script:MaxCOBound })).Count -eq 0) {
                 Write-SyncLog 'STOP: Even CO=0 failed AIDA64 Final Test! Check RAM/VSOC/BIOS.' ([ConsoleColor]::Red)
                 break
             }
-
-            $nextCO = [int[]]@(for ($i = 0; $i -lt 8; $i++) { [Math]::Min($MaxCO, $curCO[$i] + $stepVal) })
-            Write-SyncLog ("Final test failed -> Backing off +$stepVal and re-running ${fMin}m AIDA64 Final Test") ([ConsoleColor]::Yellow)
-            $curCO = Set-AllCOVerified $cpu $nextCO
+            $nextCO = [int[]]@(for ($i = 0; $i -lt $script:CoreCount; $i++) { [Math]::Min($script:MaxCOBound, $curCO[$i] + $StepVal) })
+            Write-SyncLog "Final test failed -> Backing off +$StepVal and re-running ${FMin}m AIDA64 Final Test" ([ConsoleColor]::Yellow)
+            $curCO = Set-AllCOVerified $Cpu $nextCO
         }
     } finally {
-        Stop-Process -Name 'aida64' -Force -ErrorAction SilentlyContinue
         [void][PowerKeepAwake]::SetThreadExecutionState([PowerKeepAwake]::ES_CONTINUOUS)
     }
 }
 
-# --- Main Entry (Single-Instance Mutex + Recovery + Menu) ---
-if (-not (Test-Path $DllPath)) { Write-Host "找不到 tools\SMUDebugTool\ZenStates-Core.dll" -ForegroundColor Red; if ($script:IsInteractiveConsole) { Read-Host '按回车退出' }; exit 1 }
-if (-not (Test-Path $YcExe))   { Write-Host "找不到 tools\y-cruncher\y-cruncher.exe" -ForegroundColor Red; if ($script:IsInteractiveConsole) { Read-Host '按回车退出' }; exit 1 }
-if (-not (Test-Path $AidaExe)) { Write-Host "找不到 tools\AIDA64\aida64.exe" -ForegroundColor Red; if ($script:IsInteractiveConsole) { Read-Host '按回车退出' }; exit 1 }
+# --- Main Entry (Self-elevate interactively if launched unprivileged) ---
+if (-not (Test-IsAdministrator)) {
+    if ($script:IsInteractiveConsole) {
+        try {
+            $elevArgs = '-NoProfile -ExecutionPolicy Bypass -File "' + $PSCommandPath + '"'
+            Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList $elevArgs
+            exit 0
+        } catch {
+            Write-Host '错误：需要管理员权限才能读写 SMU 寄存器（已取消提权）。' -ForegroundColor Red
+            [void](Read-Host '按回车退出')
+            exit 3
+        }
+    }
+    Write-Host '错误：请以管理员身份运行此工具（读写 SMU 寄存器需要管理员权限）。' -ForegroundColor Red
+    exit 3
+}
+if (-not (Test-Path -LiteralPath $DllPath)) { Write-Host "找不到 tools\SMUDebugTool\ZenStates-Core.dll" -ForegroundColor Red; if ($script:IsInteractiveConsole) { [void](Read-Host '按回车退出') }; exit 1 }
+if (-not (Test-Path -LiteralPath $YcExe))   { Write-Host "找不到 tools\y-cruncher\y-cruncher.exe" -ForegroundColor Red; if ($script:IsInteractiveConsole) { [void](Read-Host '按回车退出') }; exit 1 }
+if (-not (Test-Path -LiteralPath $AidaExe)) { Write-Host "找不到 tools\AIDA64\aida64.exe" -ForegroundColor Red; if ($script:IsInteractiveConsole) { [void](Read-Host '按回车退出') }; exit 1 }
 
-$mutexName = 'Global\Ryzen_CO_AutoTune_Instance'
-$createdNew = $false
-$mutex = New-Object System.Threading.Mutex($false, $mutexName, [ref]$createdNew)
+# Inspect AIDA64 edition capability
+try {
+    $vi = (Get-Item -LiteralPath $AidaExe).VersionInfo
+    $script:AidaProductLabel = "$($vi.ProductName) $($vi.FileVersion)".Trim()
+    $script:AidaIsAutomationCapable = ($script:AidaProductLabel -match 'Business|Engineer')
+} catch {}
+
+$mutex = $null
 $hasMutex = $false
+$cpu = $null
+
 try {
     try {
-        $hasMutex = $mutex.WaitOne(0, $false)
-    } catch [System.Threading.AbandonedMutexException] {
-        $hasMutex = $true
-        Write-SyncLog 'MUTEX_ABANDONED: 检测到上一个实例异常终止，已接管单实例锁。' ([ConsoleColor]::Yellow)
+        $createdNew = $false
+        $mutex = New-Object System.Threading.Mutex($false, 'Global\Ryzen_CO_AutoTune_Instance', [ref]$createdNew)
+        try {
+            $hasMutex = $mutex.WaitOne(0, $false)
+        } catch [System.Threading.AbandonedMutexException] {
+            $hasMutex = $true
+            Write-SyncLog 'MUTEX_ABANDONED: 检测到上一个实例异常终止，已接管单实例锁。' ([ConsoleColor]::Yellow)
+        }
+    } catch {
+        Write-Host ("无法获取单实例锁: " + $_.Exception.Message) -ForegroundColor Red
+        if ($script:IsInteractiveConsole) { [void](Read-Host '按回车退出') }
+        exit 2
     }
     if (-not $hasMutex) {
         Write-Host 'Ryzen CO 自动调优工具已在另一个窗口中运行，请勿重复打开！' -ForegroundColor Red
-        if ($script:IsInteractiveConsole) { Read-Host '按回车退出' }
+        if ($script:IsInteractiveConsole) { [void](Read-Host '按回车退出') }
         exit 2
     }
 
-    # Initialize authoritative journal & settle any pending crash sentinel BEFORE touching SMU
+    # Initialize journal & recover pending sentinels BEFORE touching SMU
     Import-LegacyCsvToJournalIfNeeded
     Resolve-PendingSentinels
-    Sync-HistoryCsvFromJournal
-
-    Unblock-File -Path $DllPath -ErrorAction SilentlyContinue
-    [System.Reflection.Assembly]::LoadFrom($DllPath) | Out-Null
-    $cpu = [ZenStates.Core.Cpu]::new($null)
 
     try {
-        if (-not $script:IsInteractiveConsole) {
-            $base = Read-AllCO $cpu
-            $init = Parse-COInput $StartCO $base
-            Invoke-AutoTunePipeline $cpu $init $TargetFreqMHz $ScreenTest $ScreenIters $FinalMinutes $Step
-            exit 0
+        Unblock-File -LiteralPath $DllPath -ErrorAction SilentlyContinue
+        [System.Reflection.Assembly]::LoadFrom($DllPath) | Out-Null
+        $cpu = [ZenStates.Core.Cpu]::new($null)
+    } catch {
+        Write-Host ("SMU 驱动初始化失败: " + $_.Exception.Message) -ForegroundColor Red
+        Write-Host '提示：若已开启内存完整性/内核隔离(HVCI)或易受攻击驱动阻止列表，可能会拦截 InpOutx64 驱动。' -ForegroundColor Yellow
+        if ($script:IsInteractiveConsole) { [void](Read-Host '按回车退出') }
+        exit 4
+    }
+
+    # Dynamic single-CCD topology detection
+    $topoInfo = Resolve-SingleCcdTopology -Topology $cpu.info.topology
+    if (-not $topoInfo.Supported) {
+        Write-Host ("不支持的处理器拓扑: " + $topoInfo.Reason) -ForegroundColor Red
+        if ($script:IsInteractiveConsole) { [void](Read-Host '按回车退出') }
+        exit 5
+    }
+    $script:CoreCount = $topoInfo.CoreCount
+    $script:CoreSlots = $topoInfo.CoreSlots
+    Sync-HistoryCsvFromJournal
+
+    if (-not $script:IsInteractiveConsole) {
+        $base = Read-AllCO $cpu
+        $init = Parse-COInputStrict -InputStr $StartCO -CurrentCO $base -MinCO $script:MinCOBound -MaxCO $script:MaxCOBound
+        Invoke-AutoTunePipeline -Cpu $cpu -InitCO $init -TargetMHz $TargetFreqMHz -STest $ScreenTest -SIters $ScreenIters -FMin $FinalMinutes -StepVal $Step
+        exit 0
+    }
+
+    while ($true) {
+        Clear-Host
+        $curFmax = $cpu.GetFMax()
+        $curCO   = Read-AllCO $cpu
+        $blInfo  = Get-RecommendedBaseline -TargetFmax $curFmax -TestName 'BKT' -StepVal 2
+        $evTip   = if ($script:EventLogAvailable) { '运行中' } else { '未启用(WHEA显示N/A)' }
+        $aidaTip = if ($script:AidaIsAutomationCapable) { $script:AidaProductLabel } else { "$($script:AidaProductLabel) [注意:可能不支持/SST自动烤机]" }
+        $slotStr = ($script:CoreSlots -join ',')
+        Write-Host '================================================================' -ForegroundColor Cyan
+        Write-Host '   Ryzen 9000 (Zen 5) CO 自动调优工具 (v1.5 · 单CCD动态适配)' -ForegroundColor Cyan
+        Write-Host '================================================================' -ForegroundColor Cyan
+        Write-Host ("  CPU 型号  : $($cpu.info.cpuName) ($($script:CoreCount) 核, 物理槽位 [$slotStr])")
+        Write-Host ("  当前 Fmax : ${curFmax} MHz") -ForegroundColor Yellow
+        Write-Host ('  当前 CO   : ' + (Format-CO $curCO)) -ForegroundColor Green
+        Write-Host ("  环境检测  : EventLog=$evTip | UIA=$(if($script:UiaAvailable){'可用'}else{'不可用'}) | AIDA64=$aidaTip") -ForegroundColor DarkGray
+        if ($blInfo.HasBestPass) {
+            Write-Host ('  推荐基线  : ' + (Format-CO $blInfo.BestPassCO) + " [$(Format-StatusCn $blInfo.BestPassStatus)]") -ForegroundColor Yellow
+        } elseif ($blInfo.HasAlignedBase) {
+            Write-Host ('  对齐基线  : ' + (Format-CO $blInfo.AlignedCO) + " [尚无 BKT 通过记录]") -ForegroundColor DarkGray
+        } else {
+            Write-Host "  推荐基线  : 当前 ${curFmax} MHz 无匹配基线（[1]将自动对齐）" -ForegroundColor DarkGray
         }
+        Write-Host '----------------------------------------------------------------'
+        Write-Host '  [1] 一键自动调优     （自动对齐 -> BKT每档4次迭代 -> AIDA64终测）' -ForegroundColor White
+        Write-Host '  [2] 分核负压对齐电压 （最差核基准，支持自定义 parkCO）'
+        Write-Host '  [3] 自定义模式       （改参 / 选测试项 / 加载方案 / 单跑 / 日志）'
+        Write-Host '  [0] 退出'
+        Write-Host '----------------------------------------------------------------'
+        $choice = Read-SafeLine '请选择 [0-3]'
 
-        while ($true) {
-            Clear-Host
-            $curFmax = $cpu.GetFMax()
-            $curCO   = Read-AllCO $cpu
-            $blInfo  = Get-RecommendedBaseline $curFmax 'BKT' 2
-            $evTip   = if ($script:EventLogAvailable) { '运行中' } else { '未启用（WHEA 显示 N/A，冻屏仅按重启判定）' }
-            Write-Host '================================================================' -ForegroundColor Cyan
-            Write-Host '   Ryzen 9000 (Zen 5) CO 自动调优工具 (v1.4)' -ForegroundColor Cyan
-            Write-Host '================================================================' -ForegroundColor Cyan
-            Write-Host ("  CPU 型号  : $($cpu.info.cpuName) ($($cpu.info.codeName))")
-            Write-Host ("  当前 Fmax : ${curFmax} MHz") -ForegroundColor Yellow
-            Write-Host ('  当前 CO   : ' + (Format-CO $curCO)) -ForegroundColor Green
-            Write-Host ("  EventLog  : $evTip") -ForegroundColor DarkGray
-            if ($blInfo.HasBestPass) {
-                Write-Host ('  推荐基线  : ' + (Format-CO $blInfo.BestPassCO) + "  [$(Format-StatusCn $blInfo.BestPassStatus) @ $($blInfo.BestPassTime)]") -ForegroundColor Yellow
-            } elseif ($blInfo.HasAlignedBase) {
-                Write-Host ('  对齐基线  : ' + (Format-CO $blInfo.AlignedCO) + "  [Fmax=${curFmax}MHz 尚无 BKT 通过记录]") -ForegroundColor DarkGray
-            } else {
-                Write-Host ("  推荐基线  : 当前 Fmax=${curFmax}MHz 无匹配基线（选择[1]时将自动执行对齐）") -ForegroundColor DarkGray
-            }
-            Write-Host '----------------------------------------------------------------'
-            Write-Host '  [1] 一键自动调优     （自动对齐电压 -> BKT 4轮迭代探底 -> AIDA64 三项 30m 终测）' -ForegroundColor White
-            Write-Host '  [2] 分核负压对齐电压 （最差核 -20 基准，自动对齐 8 核 VID 并保存基线）'
-            Write-Host '  [3] 自定义模式       （手动改参 / 选测试项 / 加载 profile / 单跑终测 / 看日志）'
-            Write-Host '  [0] 退出'
-            Write-Host '----------------------------------------------------------------'
-            $choice = (Read-Host '请选择 [0-3]').Trim()
+        switch ($choice) {
+            '1' {
+                try {
+                    Write-Host ''
+                    $inFreq = Read-IntInRange "目标最高频率 Fmax MHz [回车保持 ${curFmax}, 范围 $($script:MinFmaxMHz)~$($script:MaxFmaxMHz)]" $script:MinFmaxMHz $script:MaxFmaxMHz -AllowEmpty
+                    $tFreq = if ($null -eq $inFreq) { 0 } else { [int]$inFreq }
+                    $effectiveFmax = if ($tFreq -gt 0) { $tFreq } else { $curFmax }
 
-            switch ($choice) {
-                '1' {
-                    try {
-                        Write-Host ''
-                        $inFreq = Read-Host "目标最高频率 Fmax MHz [直接回车保持当前 ${curFmax}]"
-                        $tFreq = if ([string]::IsNullOrWhiteSpace($inFreq)) { 0 } else { [int]$inFreq }
-                        $effectiveFmax = if ($tFreq -gt 0) { $tFreq } else { $curFmax }
-
-                        [int[]]$autoStartCO = $null
-                        $bl = Get-RecommendedBaseline $effectiveFmax 'BKT' 2
-                        if ($bl.HasBestPass) {
-                            Write-Host ("  检测到同频 (Fmax=${effectiveFmax}MHz) 同对齐比例下 BKT 已通过的最深安全值:") -ForegroundColor Yellow
-                            Write-Host ('    [安全基线] ' + (Format-CO $bl.BestPassCO) + "  ($(Format-StatusCn $bl.BestPassStatus) @ $($bl.BestPassTime))") -ForegroundColor Green
-                            if ($bl.HasAlignedBase) {
-                                Write-Host ('    [初始对齐] ' + (Format-CO $bl.AlignedCO) + "  (初始对齐基线 @ $($bl.AlignedTime))") -ForegroundColor DarkGray
-                            }
-                            if ($null -ne $bl.NextDeeperCO) {
-                                if ($bl.NextAlreadyFailed) {
-                                    Write-Host ('    [提示] 再深一档 ' + (Format-CO $bl.NextDeeperCO) + " 历史记录已失败（$(Format-StatusCn $bl.NextFailStatus)），建议回车从安全基线起步。") -ForegroundColor DarkYellow
-                                    $opt = (Read-Host '  回车=沿用安全基线 | B=回初始对齐值 | R=重新电压对齐').Trim().ToUpperInvariant()
-                                } else {
-                                    Write-Host ('    [再深一档] ' + (Format-CO $bl.NextDeeperCO)) -ForegroundColor DarkCyan
-                                    $opt = (Read-Host '  回车=沿用安全基线 | N=直接从再深一档(-2)开跑 | B=回初始对齐值 | R=重新电压对齐').Trim().ToUpperInvariant()
-                                }
+                    [int[]]$autoStartCO = $null
+                    $bl = Get-RecommendedBaseline -TargetFmax $effectiveFmax -TestName 'BKT' -StepVal 2
+                    if ($bl.HasBestPass) {
+                        Write-Host "  检测到同频 (${effectiveFmax} MHz) BKT 已通过的最深安全值:" -ForegroundColor Yellow
+                        Write-Host ('    [安全基线] ' + (Format-CO $bl.BestPassCO) + " ($(Format-StatusCn $bl.BestPassStatus) @ $($bl.BestPassTime))") -ForegroundColor Green
+                        if ($bl.HasAlignedBase) {
+                            Write-Host ('    [初始对齐] ' + (Format-CO $bl.AlignedCO) + " (@ $($bl.AlignedTime))") -ForegroundColor DarkGray
+                        }
+                        if ($null -ne $bl.NextDeeperCO) {
+                            if ($bl.NextAlreadyFailed) {
+                                Write-Host ('    [提示] 再深一档 ' + (Format-CO $bl.NextDeeperCO) + " 历史已失败（$(Format-StatusCn $bl.NextFailStatus)）。") -ForegroundColor DarkYellow
+                                $opt = (Read-SafeLine '  回车=安全基线 | B=初始对齐值 | R=重新对齐 | 0=取消').ToUpperInvariant()
                             } else {
-                                $opt = (Read-Host '  回车=沿用安全基线 | B=回初始对齐值 | R=重新电压对齐').Trim().ToUpperInvariant()
-                            }
-
-                            if ($opt -eq 'R') {
-                                if ($tFreq -gt 0 -and $tFreq -ne $curFmax) { $curFmax = Set-FMaxVerified $cpu ([uint32]$tFreq) }
-                                $autoStartCO = Invoke-AutoVidAlign $cpu -20 -35
-                            } elseif ($opt -eq 'B' -and $bl.HasAlignedBase) {
-                                $autoStartCO = [int[]]$bl.AlignedCO
-                            } elseif ($opt -eq 'N' -and $null -ne $bl.NextDeeperCO -and -not $bl.NextAlreadyFailed) {
-                                $autoStartCO = [int[]]$bl.NextDeeperCO
-                            } else {
-                                $autoStartCO = [int[]]$bl.BestPassCO
-                            }
-                        } elseif ($bl.HasAlignedBase) {
-                            Write-Host ("  检测到同频 (Fmax=${effectiveFmax}MHz) 初始对齐基线: " + (Format-CO $bl.AlignedCO)) -ForegroundColor Yellow
-                            $realign = (Read-Host '  直接回车沿用该基线开跑，输入 R 重新执行分核电压对齐').Trim().ToUpperInvariant()
-                            if ($realign -eq 'R') {
-                                if ($tFreq -gt 0 -and $tFreq -ne $curFmax) { $curFmax = Set-FMaxVerified $cpu ([uint32]$tFreq) }
-                                $autoStartCO = Invoke-AutoVidAlign $cpu -20 -35
-                            } else {
-                                $autoStartCO = [int[]]$bl.AlignedCO
+                                Write-Host ('    [再深一档] ' + (Format-CO $bl.NextDeeperCO)) -ForegroundColor DarkCyan
+                                $opt = (Read-SafeLine '  回车=安全基线 | N=再深一档(-2) | B=初始对齐值 | R=重新对齐 | 0=取消').ToUpperInvariant()
                             }
                         } else {
-                            Write-Host "  当前 Fmax=${effectiveFmax}MHz 无匹配基线，将先自动执行「分核负压对齐电压（最差核 -20 基准）」..." -ForegroundColor Cyan
-                            if ($tFreq -gt 0 -and $tFreq -ne $curFmax) { $curFmax = Set-FMaxVerified $cpu ([uint32]$tFreq) }
-                            $autoStartCO = Invoke-AutoVidAlign $cpu -20 -35
+                            $opt = (Read-SafeLine '  回车=安全基线 | B=初始对齐值 | R=重新对齐 | 0=取消').ToUpperInvariant()
                         }
 
-                        if ($null -ne $autoStartCO) {
-                            Invoke-AutoTunePipeline $cpu ([int[]]$autoStartCO) $tFreq 'BKT' 4 30 2
+                        if ($opt -eq '0') { continue }
+                        if ($opt -eq 'R') {
+                            $ao = Read-AlignOptions $effectiveFmax
+                            if ($tFreq -gt 0 -and $tFreq -ne $curFmax) { $curFmax = Set-FMaxVerified $cpu ([uint32]$tFreq) }
+                            $autoStartCO = Invoke-AutoVidAlign -Cpu $cpu -AlignBaseWorstCO $ao.BaseWorstCO -AlignParkCO $ao.ParkCO
+                        } elseif ($opt -eq 'B' -and $bl.HasAlignedBase) {
+                            $autoStartCO = [int[]]$bl.AlignedCO
+                        } elseif ($opt -eq 'N' -and $null -ne $bl.NextDeeperCO -and -not $bl.NextAlreadyFailed) {
+                            $autoStartCO = [int[]]$bl.NextDeeperCO
+                        } elseif ($opt -eq '') {
+                            $autoStartCO = [int[]]$bl.BestPassCO
+                        } else {
+                            Write-Host '  无效选项，已取消。' -ForegroundColor Red
+                            continue
                         }
-                    } catch {
-                        Write-SyncLog ('MENU1_ERROR: ' + $_.Exception.Message) ([ConsoleColor]::Red)
+                    } elseif ($bl.HasAlignedBase) {
+                        Write-Host ('  检测到同频初始对齐基线: ' + (Format-CO $bl.AlignedCO)) -ForegroundColor Yellow
+                        $realign = (Read-SafeLine '  回车=沿用该基线 | R=重新对齐 | 0=取消').ToUpperInvariant()
+                        if ($realign -eq '0') { continue }
+                        if ($realign -eq 'R') {
+                            $ao = Read-AlignOptions $effectiveFmax
+                            if ($tFreq -gt 0 -and $tFreq -ne $curFmax) { $curFmax = Set-FMaxVerified $cpu ([uint32]$tFreq) }
+                            $autoStartCO = Invoke-AutoVidAlign -Cpu $cpu -AlignBaseWorstCO $ao.BaseWorstCO -AlignParkCO $ao.ParkCO
+                        } elseif ($realign -eq '') {
+                            $autoStartCO = [int[]]$bl.AlignedCO
+                        } else { continue }
+                    } else {
+                        Write-Host "  当前 ${effectiveFmax} MHz 无匹配基线，将先执行分核电压对齐。" -ForegroundColor Cyan
+                        $goAlign = (Read-SafeLine '  确认开始对齐并自动寻优？(Y/回车=开始，0=取消)').ToUpperInvariant()
+                        if ($goAlign -eq '0') { continue }
+                        $ao = Read-AlignOptions $effectiveFmax
+                        if ($tFreq -gt 0 -and $tFreq -ne $curFmax) { $curFmax = Set-FMaxVerified $cpu ([uint32]$tFreq) }
+                        $autoStartCO = Invoke-AutoVidAlign -Cpu $cpu -AlignBaseWorstCO $ao.BaseWorstCO -AlignParkCO $ao.ParkCO
                     }
-                    Read-Host "`n全自动调优流程结束，按回车返回主菜单"
+
+                    if ($null -ne $autoStartCO) {
+                        Invoke-AutoTunePipeline -Cpu $cpu -InitCO ([int[]]$autoStartCO) -TargetMHz $tFreq -STest 'BKT' -SIters $ScreenIters -FMin $FinalMinutes -StepVal $Step
+                    }
+                } catch {
+                    Write-SyncLog ('MENU1_ERROR: ' + $_.Exception.Message) ([ConsoleColor]::Red)
                 }
-                '2' {
+                [void](Read-Host "`n按回车返回主菜单")
+            }
+            '2' {
+                try {
+                    Write-Host ''
+                    $inFreq = Read-IntInRange "对齐前目标 Fmax MHz [回车保持 ${curFmax}, 范围 $($script:MinFmaxMHz)~$($script:MaxFmaxMHz)]" $script:MinFmaxMHz $script:MaxFmaxMHz -AllowEmpty
+                    $effFmax = if ($null -ne $inFreq) { [int]$inFreq } else { $curFmax }
+                    $ao = Read-AlignOptions $effFmax
+                    if ($null -ne $inFreq) { [void](Set-FMaxVerified $cpu ([uint32]$inFreq)) }
+                    [void](Invoke-AutoVidAlign -Cpu $cpu -AlignBaseWorstCO $ao.BaseWorstCO -AlignParkCO $ao.ParkCO)
+                } catch {
+                    Write-SyncLog ('MENU2_ERROR: ' + $_.Exception.Message) ([ConsoleColor]::Red)
+                }
+                [void](Read-Host "`n按回车返回主菜单")
+            }
+            '3' {
+                while ($true) {
+                    Clear-Host
+                    $curFmax = 0
+                    $curCO = @()
                     try {
-                        Write-Host ''
-                        $inFreq = Read-Host "对齐前是否设置目标 Fmax MHz [直接回车保持当前 ${curFmax}]"
-                        if (-not [string]::IsNullOrWhiteSpace($inFreq)) {
-                            [void](Set-FMaxVerified $cpu ([uint32]$inFreq))
-                        }
-                        [void](Invoke-AutoVidAlign $cpu -20 -35)
-                    } catch {
-                        Write-SyncLog ('MENU2_ERROR: ' + $_.Exception.Message) ([ConsoleColor]::Red)
-                    }
-                    Read-Host "`n按回车返回主菜单"
-                }
-                '3' {
-                    while ($true) {
-                        Clear-Host
                         $curFmax = $cpu.GetFMax()
                         $curCO   = Read-AllCO $cpu
-                        Write-Host '================ 自定义模式（高级）================' -ForegroundColor Yellow
-                        Write-Host ("  当前 Fmax : ${curFmax} MHz | 当前 CO : " + (Format-CO $curCO)) -ForegroundColor DarkGray
-                        Write-Host '---------------------------------------------------'
-                        Write-Host '  [1] 自定义自动寻优（自选 CO / 测试项 / 迭代数 / 步进）'
-                        Write-Host '  [2] 手动修改目标频率 (Fmax) 或 8 核 CO'
-                        Write-Host '  [3] 从 profile\ 加载已保存方案并一键应用'
-                        Write-Host '  [4] 仅运行一轮 AIDA64 三项终测（CPU+FPU+Cache）'
-                        Write-Host '  [5] 查看最近 25 行日志 (log\autotune.log)'
-                        Write-Host '  [6] 查看崩盘/失败摘要 (log\crash_history.log)'
-                        Write-Host '  [0] 返回主菜单'
-                        Write-Host '---------------------------------------------------'
-                        $sub = (Read-Host '请选择 [0-6]').Trim()
+                    } catch {
+                        Write-SyncLog ('MENU3_READ_ERROR: ' + $_.Exception.Message) ([ConsoleColor]::Red)
+                        [void](Read-Host '按回车返回主菜单')
+                        break
+                    }
+                    Write-Host '================ 自定义模式（高级）================' -ForegroundColor Yellow
+                    Write-Host ("  当前: ${curFmax} MHz | " + (Format-CO $curCO)) -ForegroundColor DarkGray
+                    Write-Host '---------------------------------------------------'
+                    Write-Host '  [1] 自定义自动寻优（自选 CO / 测试项 / 迭代数 / 步进）'
+                    Write-Host '  [2] 手动修改目标频率 (Fmax) 或各核 CO'
+                    Write-Host '  [3] 从 profile\ 加载已保存方案并一键应用'
+                    Write-Host '  [4] 仅运行一轮 AIDA64 三项终测（CPU+FPU+Cache）'
+                    Write-Host '  [5] 查看最近 25 行运行日志（含备用日志）'
+                    Write-Host '  [6] 查看崩盘/失败摘要 (log\crash_history.log)'
+                    Write-Host '  [0] 返回主菜单'
+                    Write-Host '---------------------------------------------------'
+                    $sub = Read-SafeLine '请选择 [0-6]'
 
+                    try {
                         switch ($sub) {
                             '1' {
-                                $inFreq = Read-Host "1) 目标频率 Fmax MHz [回车保持 ${curFmax}]"
-                                $tFreq  = if ([string]::IsNullOrWhiteSpace($inFreq)) { 0 } else { [int]$inFreq }
+                                $inFreq = Read-IntInRange "1) 目标频率 Fmax MHz [回车保持 ${curFmax}, 范围 $($script:MinFmaxMHz)~$($script:MaxFmaxMHz)]" $script:MinFmaxMHz $script:MaxFmaxMHz -AllowEmpty
+                                $tFreq = if ($null -eq $inFreq) { 0 } else { [int]$inFreq }
                                 $activeFmax = if ($tFreq -gt 0) { $tFreq } else { $curFmax }
-                                $sel = Select-COInteractive $activeFmax $curCO '2) 选择起始 CO'
-                                if ($null -eq $sel) { continue }
+                                $sel = Select-COInteractive -CurFmax $activeFmax -CurCO $curCO -Title '2) 选择起始 CO'
+                                if ($null -eq $sel) { break }
                                 $initCO = [int[]]$sel.CO
-                                if ($null -ne $sel.FmaxMHz -and $sel.FmaxMHz -gt 0 -and $sel.FmaxMHz -ne $activeFmax) {
-                                    $syncF = (Read-Host "  所选方案目标频率为 $($sel.FmaxMHz) MHz，与当前 ${activeFmax} MHz 不同。是否同步切换目标频率？(Y=同步 / 回车=仅取 CO)").Trim().ToUpperInvariant()
-                                    if ($syncF -eq 'Y') { $tFreq = [int]$sel.FmaxMHz }
+                                if ($null -ne $sel.FmaxMHz) {
+                                    $synced = Confirm-FmaxSync -Cpu $cpu -CurrentFmax $activeFmax -SelectedFmax ([int]$sel.FmaxMHz)
+                                    if ($synced -gt 0) { $tFreq = $synced }
                                 }
-                                $inTest = Read-Host '3) 试错项目 BKT / VT3 / BBP [默认 BKT]'
-                                $sTest  = if ([string]::IsNullOrWhiteSpace($inTest)) { 'BKT' } else { $inTest.Trim().ToUpperInvariant() }
-                                $inSIters = Read-Host '4) 试错目标完整迭代数（不含第0轮自检）[默认 4]'
-                                $sIters   = if ([string]::IsNullOrWhiteSpace($inSIters)) { 4 } else { [int]$inSIters }
-                                $inFMin   = Read-Host '5) AIDA64 三项终测时长（分钟）[默认 30]'
-                                $fMin     = if ([string]::IsNullOrWhiteSpace($inFMin)) { 30 } else { [int]$inFMin }
-                                $inStep   = Read-Host '6) 步进值 [默认 2]'
-                                $st       = if ([string]::IsNullOrWhiteSpace($inStep)) { 2 } else { [int]$inStep }
+                                $sTest = Read-ScreenTestChoice -DefaultTest $ScreenTest
+                                $inSIters = Read-IntInRange "4) 试错目标完整迭代数（不含第0轮自检）[默认 $ScreenIters, 范围 1~200]" 1 200 -AllowEmpty
+                                $sIters = if ($null -eq $inSIters) { $ScreenIters } else { [int]$inSIters }
+                                $inFMin = Read-IntInRange "5) AIDA64 三项终测时长（分钟）[默认 $FinalMinutes, 范围 1~1440]" 1 1440 -AllowEmpty
+                                $fMin = if ($null -eq $inFMin) { $FinalMinutes } else { [int]$inFMin }
+                                $inStep = Read-IntInRange "6) 步进值 [默认 $Step, 范围 1~20]" 1 20 -AllowEmpty
+                                $st = if ($null -eq $inStep) { $Step } else { [int]$inStep }
                                 Write-Host ''
-                                Write-Host ('  即将开始: 目标频率={0} MHz | 起始 CO={1} | 试错={2}({3}轮) | 终测=AIDA64({4}分钟) | 步进={5}' -f $(if($tFreq -gt 0){$tFreq}else{$curFmax}), (Format-CO $initCO), $sTest, $sIters, $fMin, $st) -ForegroundColor Yellow
-                                $go = (Read-Host '确认开跑？输入 Y 开始').Trim().ToUpperInvariant()
+                                Write-Host ('  即将开始: 目标={0} MHz | CO={1} | 试错={2}({3}次迭代) | 终测=AIDA64({4}m) | 步进={5}' -f $(if($tFreq -gt 0){$tFreq}else{$curFmax}), (Format-CO $initCO), $sTest, $sIters, $fMin, $st) -ForegroundColor Yellow
+                                $go = (Read-SafeLine '确认开跑？输入 Y 开始').ToUpperInvariant()
                                 if ($go -eq 'Y') {
-                                    Invoke-AutoTunePipeline $cpu $initCO $tFreq $sTest $sIters $fMin $st
-                                    Read-Host "`n流程结束，按回车继续"
+                                    Invoke-AutoTunePipeline -Cpu $cpu -InitCO $initCO -TargetMHz $tFreq -STest $sTest -SIters $sIters -FMin $fMin -StepVal $st
+                                    [void](Read-Host "`n流程结束，按回车继续")
                                 }
                             }
                             '2' {
-                                $inFreq = Read-Host "新目标频率 Fmax MHz（回车不改，当前 ${curFmax}）"
-                                if (-not [string]::IsNullOrWhiteSpace($inFreq)) {
-                                    $curFmax = Set-FMaxVerified $cpu ([uint32]$inFreq)
-                                }
-                                $sel = Select-COInteractive $curFmax $curCO '修改 8 核 CO'
+                                $inFreq = Read-IntInRange "新目标频率 Fmax MHz（回车不改，当前 ${curFmax}, 范围 $($script:MinFmaxMHz)~$($script:MaxFmaxMHz)）" $script:MinFmaxMHz $script:MaxFmaxMHz -AllowEmpty
+                                if ($null -ne $inFreq) { $curFmax = Set-FMaxVerified $cpu ([uint32]$inFreq) }
+                                $sel = Select-COInteractive -CurFmax $curFmax -CurCO $curCO -Title "修改 $($script:CoreCount) 核 CO"
                                 if ($null -ne $sel) {
-                                    if ($null -ne $sel.FmaxMHz -and $sel.FmaxMHz -gt 0 -and $sel.FmaxMHz -ne $curFmax) {
-                                        $syncF = (Read-Host "  所选方案目标频率为 $($sel.FmaxMHz) MHz，与当前 ${curFmax} MHz 不同。是否同步切换目标频率？(Y=同步 / 回车=仅取 CO)").Trim().ToUpperInvariant()
-                                        if ($syncF -eq 'Y') { [void](Set-FMaxVerified $cpu ([uint32]$sel.FmaxMHz)) }
+                                    if ($null -ne $sel.FmaxMHz) {
+                                        [void](Confirm-FmaxSync -Cpu $cpu -CurrentFmax $curFmax -SelectedFmax ([int]$sel.FmaxMHz) -ApplyImmediately)
                                     }
                                     [void](Set-AllCOVerified $cpu ([int[]]$sel.CO))
                                 }
-                                Read-Host '按回车继续'
+                                [void](Read-Host '按回车继续')
                             }
                             '3' {
-                                $chosen = Select-ProfileInteractive $curFmax $curCO
+                                $chosen = Select-ProfileInteractive -CurFmax $curFmax -CurCO $curCO
                                 if ($null -ne $chosen) {
-                                    if ($chosen.FmaxMHz -gt 0 -and $chosen.FmaxMHz -ne $curFmax) {
-                                        $syncF = (Read-Host "  所选方案目标频率为 $($chosen.FmaxMHz) MHz，与当前 ${curFmax} MHz 不同。是否同步切换目标频率？(Y=同步 / 回车=仅应用 CO)").Trim().ToUpperInvariant()
-                                        if ($syncF -eq 'Y') { [void](Set-FMaxVerified $cpu ([uint32]$chosen.FmaxMHz)) }
-                                    }
+                                    [void](Confirm-FmaxSync -Cpu $cpu -CurrentFmax $curFmax -SelectedFmax ([int]$chosen.FmaxMHz) -ApplyImmediately)
                                     [void](Set-AllCOVerified $cpu ([int[]]$chosen.CO))
                                 }
-                                Read-Host '按回车继续'
+                                [void](Read-Host '按回车继续')
                             }
                             '4' {
-                                $checkedCO = Confirm-FreezeRiskIfAny $curFmax $curCO 'AIDA64 三项终测'
-                                if ($null -eq $checkedCO) { continue }
+                                $inMin = Read-IntInRange "AIDA64 三项终测时长（分钟）[默认 $FinalMinutes, 范围 1~1440]" 1 1440 -AllowEmpty
+                                $m = if ($null -eq $inMin) { $FinalMinutes } else { [int]$inMin }
+                                $checkedCO = Confirm-FreezeRiskIfAny -TargetFmax $curFmax -TargetCO $curCO -StageLabel 'AIDA64 三项终测'
+                                if ($null -eq $checkedCO) { break }
                                 if ((Format-CO $checkedCO) -ne (Format-CO $curCO)) {
                                     $curCO = Set-AllCOVerified $cpu ([int[]]$checkedCO)
                                 }
-                                $inMin = Read-Host 'AIDA64 三项终测时长（分钟）[默认 30]'
-                                $m = if ([string]::IsNullOrWhiteSpace($inMin)) { 30 } else { [int]$inMin }
                                 [void][PowerKeepAwake]::SetThreadExecutionState([PowerKeepAwake]::ES_CONTINUOUS -bor [PowerKeepAwake]::ES_SYSTEM_REQUIRED)
-                                try { [void](Run-AidaFinal -round 1 -fmaxMHz $curFmax -co $curCO -durationMin $m) }
+                                try { [void](Run-AidaFinal -Round 1 -FmaxMHz $curFmax -CO $curCO -DurationMin $m) }
                                 finally { [void][PowerKeepAwake]::SetThreadExecutionState([PowerKeepAwake]::ES_CONTINUOUS) }
-                                Read-Host "`n测试结束，按回车继续"
+                                [void](Read-Host "`n测试结束，按回车继续")
                             }
                             '5' {
-                                if (Test-Path $LogPath) { Get-Content $LogPath -Tail 25 -Encoding UTF8 } else { Write-Host '暂无日志。' }
-                                Read-Host "`n按回车继续"
+                                if (Test-Path -LiteralPath $LogPath) { Get-Content -LiteralPath $LogPath -Tail 25 -Encoding UTF8 } else { Write-Host '暂无主日志。' }
+                                if (Test-Path -LiteralPath $FallbackLog) {
+                                    Write-Host '--- 备用日志 (autotune_fallback.log) ---' -ForegroundColor Yellow
+                                    Get-Content -LiteralPath $FallbackLog -Tail 10 -Encoding UTF8
+                                }
+                                [void](Read-Host "`n按回车继续")
                             }
                             '6' {
-                                if (Test-Path $CrashLogPath) { Get-Content $CrashLogPath -Tail 30 -Encoding UTF8 } else { Write-Host '暂无崩盘/失败记录。' }
-                                Read-Host "`n按回车继续"
+                                if (Test-Path -LiteralPath $CrashLogPath) { Get-Content -LiteralPath $CrashLogPath -Tail 30 -Encoding UTF8 } else { Write-Host '暂无崩盘/失败记录。' }
+                                [void](Read-Host "`n按回车继续")
                             }
                             '0' { break }
                         }
-                        if ($sub -eq '0') { break }
+                    } catch {
+                        Write-SyncLog ('MENU3_ERROR: ' + $_.Exception.Message) ([ConsoleColor]::Red)
+                        [void](Read-Host "`n操作出错，按回车继续")
                     }
+                    if ($sub -eq '0') { break }
                 }
-                '0' { break }
-                default { Write-Host '无效输入。' -ForegroundColor Red; Start-Sleep -Seconds 1 }
             }
-            if ($choice -eq '0') { break }
+            '0' { break }
+            default { Write-Host '无效输入。' -ForegroundColor Red; Start-Sleep -Seconds 1 }
         }
-    } finally {
-        Set-CtrlCIntercept $false
-        [SteadyMemLoader]::Stop()
-        Stop-Process -Name 'aida64' -Force -ErrorAction SilentlyContinue
-        [void][PowerKeepAwake]::SetThreadExecutionState([PowerKeepAwake]::ES_CONTINUOUS)
-        if ($null -ne $cpu) { $cpu.Dispose() }
+        if ($choice -eq '0') { break }
     }
 } finally {
-    if ($hasMutex) {
-        try { $mutex.ReleaseMutex() } catch {}
+    Set-CtrlCIntercept $false
+    [SteadyMemLoader]::Stop()
+    if ($script:AidaLaunchedByTool) {
+        Stop-Process -Name 'aida64' -Force -ErrorAction SilentlyContinue
     }
-    if ($null -ne $mutex) { $mutex.Dispose() }
+    [void][PowerKeepAwake]::SetThreadExecutionState([PowerKeepAwake]::ES_CONTINUOUS)
+    if ($null -ne $cpu) { try { $cpu.Dispose() } catch {} }
+    if ($hasMutex -and $null -ne $mutex) { try { $mutex.ReleaseMutex() } catch {} }
+    if ($null -ne $mutex) { try { $mutex.Dispose() } catch {} }
 }
