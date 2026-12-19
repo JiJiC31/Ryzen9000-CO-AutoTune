@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  Ryzen 9000 (Zen 5) Portable Single-CCD Interactive & CLI CO Auto-Tuner (v1.5)
+  Ryzen 9000 (Zen 5) Portable Single-CCD Interactive & CLI CO Auto-Tuner (v1.5.1)
   Architecture mirrors future Rust workspace:
     bin\RyzenCoCore.psm1     -> co-core (pure logic & data contracts, no globals/HW/GUI)
     bin\Ryzen_CO_AutoTune.ps1 -> host layer (storage, SMU adapter, Win32 platform, CLI/menu)
@@ -36,7 +36,7 @@ try {
     [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 } catch {}
 $OutputEncoding = [System.Text.Encoding]::UTF8
-$Host.UI.RawUI.WindowTitle = 'Ryzen 9000 CO 自动调优工具 (v1.5)'
+$Host.UI.RawUI.WindowTitle = 'Ryzen 9000 CO 自动调优工具 (v1.5.1)'
 
 # --- Load Pure Domain Core Module ---
 $coreModulePath = Join-Path $PSScriptRoot 'RyzenCoCore.psm1'
@@ -214,6 +214,8 @@ $script:CoreCount            = 0
 $script:CoreSlots            = @()
 $script:MinFmaxMHz           = 3000
 $script:MaxFmaxMHz           = 6500
+$script:DetectedMinFmaxMHz   = 0
+$script:DetectedMaxFmaxMHz   = 0
 $script:MinCOBound           = $MinCO
 $script:MaxCOBound           = $MaxCO
 if ($script:MinCOBound -gt $script:MaxCOBound) {
@@ -709,7 +711,7 @@ function Resolve-PendingSentinels {
             Write-SyncLog $msg ([ConsoleColor]::Yellow)
             Write-CrashLog $msg $runId
             if ($classification -match 'FREEZE') {
-                Write-Host "  [提示] 上次在「分核电压对齐」探测期间发生异常重启（未污染历史安全表）。下次对齐建议调高 parkCO（当前为 $park）。" -ForegroundColor Yellow
+                Write-Host "  [提示] 上次在「分核电压对齐」探测期间发生异常重启（未污染历史安全表）。下次对齐建议调高“其余核心临时负压值”（往 0 靠近，当前为 $park）。" -ForegroundColor Yellow
             }
         } else {
             $recordAsFreeze = $false
@@ -861,23 +863,126 @@ function Set-AllCOVerified {
     return [int[]]$verified
 }
 
+function Restore-FMaxToBefore {
+    param($Cpu, [uint32]$BeforeMHz, [int]$MaxRetries = 3)
+    try {
+        $cur = [uint32]$Cpu.GetFMax()
+        if ($cur -eq $BeforeMHz) {
+            return [pscustomobject]@{ Ok = $true; ActualMHz = [int]$cur }
+        }
+    } catch {}
+    $lastActual = -1
+    for ($i = 1; $i -le $MaxRetries; $i++) {
+        try {
+            $ok = $Cpu.SetFMax($BeforeMHz)
+            Start-Sleep -Milliseconds 300
+            $rb = [uint32]$Cpu.GetFMax()
+            $lastActual = [int]$rb
+            if ($ok -and $rb -eq $BeforeMHz) {
+                Write-SyncLog "SMU_FMAX_ROLLBACK_OK -> ${rb}MHz" ([ConsoleColor]::Yellow)
+                return [pscustomobject]@{ Ok = $true; ActualMHz = [int]$rb }
+            }
+            Write-SyncLog "SMU_FMAX_ROLLBACK_RETRY attempt=$i detail=ok=$ok readback=${rb}MHz target=${BeforeMHz}MHz" ([ConsoleColor]::Yellow)
+        } catch {
+            Write-SyncLog ("SMU_FMAX_ROLLBACK_ERR attempt=$i detail=" + $_.Exception.Message) ([ConsoleColor]::Red)
+        }
+        if ($i -lt $MaxRetries) { Start-Sleep -Milliseconds 500 }
+    }
+    Write-SyncLog "SMU_FMAX_ROLLBACK_FAIL: 未能回退至 ${BeforeMHz}MHz（当前读回 ${lastActual}MHz）。" ([ConsoleColor]::Red)
+    return [pscustomobject]@{ Ok = $false; ActualMHz = $lastActual }
+}
+
 function Set-FMaxVerified {
     param($Cpu, [uint32]$TargetMHz, [int]$MaxRetries = 3)
-    if ($TargetMHz -lt $script:MinFmaxMHz -or $TargetMHz -gt $script:MaxFmaxMHz) {
-        throw "目标频率 $TargetMHz MHz 超出安全范围 ($($script:MinFmaxMHz)~$($script:MaxFmaxMHz) MHz)"
+    if ($TargetMHz -gt $script:MaxFmaxMHz) {
+        if ($script:DetectedMaxFmaxMHz -gt 0) {
+            throw "当前处理器可设定的 Fmax 最大值为 $($script:DetectedMaxFmaxMHz) MHz，填入的值 $TargetMHz MHz 非法。"
+        }
+        throw "目标频率 $TargetMHz MHz 超出允许范围 ($($script:MinFmaxMHz)~$($script:MaxFmaxMHz) MHz)。"
     }
-    $before = $Cpu.GetFMax()
+    if ($TargetMHz -lt $script:MinFmaxMHz) {
+        if ($script:DetectedMinFmaxMHz -gt 0) {
+            throw "当前处理器可设定的 Fmax 最小值为 $($script:DetectedMinFmaxMHz) MHz，填入的值 $TargetMHz MHz 非法。"
+        }
+        throw "目标频率 $TargetMHz MHz 超出允许范围 ($($script:MinFmaxMHz)~$($script:MaxFmaxMHz) MHz)。"
+    }
+
+    $before = [uint32]$Cpu.GetFMax()
+    if ($TargetMHz -eq $before) { return [int]$before }
     Write-SyncLog "SMU_FMAX_ATTEMPT -> before=${before}MHz target=${TargetMHz}MHz" ([ConsoleColor]::DarkCyan)
-    $verified = Invoke-WithRetry -Label 'SMU_FMAX' -MaxRetries $MaxRetries -Action {
-        param($attempt)
-        $ok = $Cpu.SetFMax($TargetMHz)
-        Start-Sleep -Milliseconds 300
-        $rb = $Cpu.GetFMax()
-        return [pscustomobject]@{ Ok = ($ok -and $rb -eq $TargetMHz); Value = $rb; Detail = "ok=$ok readback=${rb}MHz" }
+
+    $verified = $false
+    $verifiedVal = 0
+    $clamped = $false
+    $clampedTo = 0
+    $prevClampRb = -1
+    $caughtErr = $null
+
+    try {
+        for ($attempt = 1; $attempt -le $MaxRetries; $attempt++) {
+            $ok = $Cpu.SetFMax($TargetMHz)
+            Start-Sleep -Milliseconds 300
+            $rb = [uint32]$Cpu.GetFMax()
+            if ($ok -and $rb -eq $TargetMHz) {
+                $verified = $true
+                $verifiedVal = [int]$rb
+                break
+            }
+            Write-SyncLog "SMU_FMAX_RETRY attempt=$attempt detail=ok=$ok readback=${rb}MHz" ([ConsoleColor]::Yellow)
+            if ($ok -and $rb -gt 0 -and $rb -ne $TargetMHz) {
+                if ($prevClampRb -eq [int]$rb) {
+                    $clamped = $true
+                    $clampedTo = [int]$rb
+                    break
+                }
+                $prevClampRb = [int]$rb
+            } else {
+                $prevClampRb = -1
+            }
+            if ($attempt -lt $MaxRetries) { Start-Sleep -Seconds 1 }
+        }
+    } catch {
+        $caughtErr = $_.Exception.Message
     }
-    Write-SyncLog "SMU_FMAX_OK (verified) -> ${verified}MHz" ([ConsoleColor]::Green)
-    Save-Profile -FileName 'last_applied.json' -FmaxMHz ([int]$verified) -CO (Read-AllCO $Cpu) -Note '最近一次调整目标频率时的参数'
-    return [int]$verified
+
+    if ($verified) {
+        Write-SyncLog "SMU_FMAX_OK (verified) -> ${verifiedVal}MHz" ([ConsoleColor]::Green)
+        Save-Profile -FileName 'last_applied.json' -FmaxMHz $verifiedVal -CO (Read-AllCO $Cpu) -Note '最近一次调整目标频率时的参数'
+        return $verifiedVal
+    }
+
+    $rbRes = Restore-FMaxToBefore -Cpu $Cpu -BeforeMHz $before
+    $rollbackNote = if ($rbRes.Ok) {
+        "已自动回退到原频率 ${before} MHz。"
+    } else {
+        "尝试回退到原频率 ${before} MHz 失败（当前读回 $($rbRes.ActualMHz) MHz），请手动检查。"
+    }
+
+    if ($clamped) {
+        if ($clampedTo -lt [int]$TargetMHz) {
+            $script:DetectedMaxFmaxMHz = $clampedTo
+            if ($clampedTo -ge $script:MinFmaxMHz -and $clampedTo -lt $script:MaxFmaxMHz) {
+                $script:MaxFmaxMHz = $clampedTo
+            }
+            $msg = "当前处理器可设定的 Fmax 最大值为 ${clampedTo} MHz，填入的值 ${TargetMHz} MHz 非法，$rollbackNote"
+        } else {
+            $script:DetectedMinFmaxMHz = $clampedTo
+            if ($clampedTo -le $script:MaxFmaxMHz -and $clampedTo -gt $script:MinFmaxMHz) {
+                $script:MinFmaxMHz = $clampedTo
+            }
+            $msg = "当前处理器可设定的 Fmax 最小值为 ${clampedTo} MHz，填入的值 ${TargetMHz} MHz 非法，$rollbackNote"
+        }
+        Write-SyncLog "SMU_FMAX_CLAMPED: $msg" ([ConsoleColor]::Red)
+        throw $msg
+    }
+
+    if ($null -ne $caughtErr) {
+        $msg = "设置 Fmax=${TargetMHz}MHz 时出错（$caughtErr），$rollbackNote"
+    } else {
+        $msg = "设置 Fmax=${TargetMHz}MHz 连续 $MaxRetries 次校验失败，$rollbackNote"
+    }
+    Write-SyncLog "SMU_FMAX_FATAL: $msg" ([ConsoleColor]::Red)
+    throw $msg
 }
 
 function Measure-SteadyVid {
@@ -1416,12 +1521,45 @@ function Read-ScreenTestChoice {
     }
 }
 
+function Get-FmaxRangeHint {
+    if ($script:DetectedMaxFmaxMHz -gt 0 -or $script:DetectedMinFmaxMHz -gt 0) {
+        return "范围 $($script:MinFmaxMHz)~$($script:MaxFmaxMHz)"
+    }
+    return "范围 $($script:MinFmaxMHz)~$($script:MaxFmaxMHz)，实际受 CPU/BIOS 上限限制"
+}
+
+function Read-FmaxInput {
+    param([string]$LabelPrefix, [int]$CurrentFmax)
+    $hint = Get-FmaxRangeHint
+    $prompt = "$LabelPrefix [回车保持 ${CurrentFmax}, $hint]"
+    while ($true) {
+        $raw = Read-SafeLine $prompt
+        if ($raw -eq '') { return $null }
+        $parsed = 0
+        if (Test-StrictIntValue $raw ([ref]$parsed)) {
+            if ($parsed -ge $script:MinFmaxMHz -and $parsed -le $script:MaxFmaxMHz) {
+                return $parsed
+            }
+            if ($parsed -gt $script:MaxFmaxMHz -and $script:DetectedMaxFmaxMHz -gt 0) {
+                Write-Host "  输入非法：当前处理器可设定的 Fmax 最大值为 $($script:DetectedMaxFmaxMHz) MHz，填入的值 $parsed MHz 超出上限。" -ForegroundColor Red
+                continue
+            }
+            if ($parsed -lt $script:MinFmaxMHz -and $script:DetectedMinFmaxMHz -gt 0) {
+                Write-Host "  输入非法：当前处理器可设定的 Fmax 最小值为 $($script:DetectedMinFmaxMHz) MHz，填入的值 $parsed MHz 低于下限。" -ForegroundColor Red
+                continue
+            }
+        }
+        Write-Host "  输入无效，请输入 $($script:MinFmaxMHz) 到 $($script:MaxFmaxMHz) 之间的整数（或直接回车）。" -ForegroundColor Red
+    }
+}
+
 function Read-AlignOptions {
     param([int]$TargetFmax)
     $recPark = Get-RecommendedSafeParkCO -Records (Get-AllHistoryRecords) -TargetFmax $TargetFmax -DefaultParkCO $ParkCO -CoreCount $script:CoreCount
     $inBase = Read-IntInRange "  最差核基准 CO [回车=$BaseWorstCO, 范围 -40~0]" -40 0 -AllowEmpty
     $baseW = if ($null -eq $inBase) { $BaseWorstCO } else { [int]$inBase }
-    $inPark = Read-IntInRange "  对齐期其余核压低值 parkCO [回车=$recPark, 范围 -45~-5]" -45 -5 -AllowEmpty
+    Write-Host '  说明：测量单个核心电压时，程序会先把其余核心临时设为更低的负压值，避免它们干扰测量。' -ForegroundColor DarkGray
+    $inPark = Read-IntInRange "  其余核心临时负压值 [回车=$recPark, 范围 -45~-5]" -45 -5 -AllowEmpty
     $pk = if ($null -eq $inPark) { $recPark } else { [int]$inPark }
     if ($pk -gt $baseW) { $pk = $baseW }
     return [pscustomobject]@{ BaseWorstCO = $baseW; ParkCO = $pk }
@@ -1784,7 +1922,7 @@ try {
         $aidaTip = if ($script:AidaIsAutomationCapable) { $script:AidaProductLabel } else { "$($script:AidaProductLabel) [注意:可能不支持/SST自动烤机]" }
         $slotStr = ($script:CoreSlots -join ',')
         Write-Host '================================================================' -ForegroundColor Cyan
-        Write-Host '   Ryzen 9000 (Zen 5) CO 自动调优工具 (v1.5 · 单CCD动态适配)' -ForegroundColor Cyan
+        Write-Host '   Ryzen 9000 (Zen 5) CO 自动调优工具 (v1.5.1 · 单CCD动态适配)' -ForegroundColor Cyan
         Write-Host '================================================================' -ForegroundColor Cyan
         Write-Host ("  CPU 型号  : $($cpu.info.cpuName) ($($script:CoreCount) 核, 物理槽位 [$slotStr])")
         Write-Host ("  当前 Fmax : ${curFmax} MHz") -ForegroundColor Yellow
@@ -1798,18 +1936,20 @@ try {
             Write-Host "  推荐基线  : 当前 ${curFmax} MHz 无匹配基线（[1]将自动对齐）" -ForegroundColor DarkGray
         }
         Write-Host '----------------------------------------------------------------'
-        Write-Host '  [1] 一键自动调优     （自动对齐 -> BKT每档4次迭代 -> AIDA64终测）' -ForegroundColor White
-        Write-Host '  [2] 分核负压对齐电压 （最差核基准，支持自定义 parkCO）'
-        Write-Host '  [3] 自定义模式       （改参 / 选测试项 / 加载方案 / 单跑 / 日志）'
+        Write-Host '  [1] 一键自动调优     （自动对齐 -> BKT快测 -> 最终稳定性测试）' -ForegroundColor White
+        Write-Host '  [2] 分核负压对齐电压 （按最差和基准对齐电压）'
+        Write-Host '  [3] 自定义模式       （手动修改参数与方案等）'
         Write-Host '  [0] 退出'
         Write-Host '----------------------------------------------------------------'
         $choice = Read-SafeLine '请选择 [0-3]'
 
         switch ($choice) {
             '1' {
+                $origFmax = [uint32]$curFmax
+                $fmaxChangedForAlign = $false
                 try {
                     Write-Host ''
-                    $inFreq = Read-IntInRange "目标最高频率 Fmax MHz [回车保持 ${curFmax}, 范围 $($script:MinFmaxMHz)~$($script:MaxFmaxMHz)]" $script:MinFmaxMHz $script:MaxFmaxMHz -AllowEmpty
+                    $inFreq = Read-FmaxInput -LabelPrefix '目标最高频率 Fmax MHz' -CurrentFmax $curFmax
                     $tFreq = if ($null -eq $inFreq) { 0 } else { [int]$inFreq }
                     $effectiveFmax = if ($tFreq -gt 0) { $tFreq } else { $curFmax }
 
@@ -1836,8 +1976,9 @@ try {
                         if ($opt -eq '0') { continue }
                         if ($opt -eq 'R') {
                             $ao = Read-AlignOptions $effectiveFmax
-                            if ($tFreq -gt 0 -and $tFreq -ne $curFmax) { $curFmax = Set-FMaxVerified $cpu ([uint32]$tFreq) }
+                            if ($tFreq -gt 0 -and $tFreq -ne $curFmax) { $curFmax = Set-FMaxVerified $cpu ([uint32]$tFreq); $fmaxChangedForAlign = $true }
                             $autoStartCO = Invoke-AutoVidAlign -Cpu $cpu -AlignBaseWorstCO $ao.BaseWorstCO -AlignParkCO $ao.ParkCO
+                            $fmaxChangedForAlign = $false
                         } elseif ($opt -eq 'B' -and $bl.HasAlignedBase) {
                             $autoStartCO = [int[]]$bl.AlignedCO
                         } elseif ($opt -eq 'N' -and $null -ne $bl.NextDeeperCO -and -not $bl.NextAlreadyFailed) {
@@ -1854,8 +1995,9 @@ try {
                         if ($realign -eq '0') { continue }
                         if ($realign -eq 'R') {
                             $ao = Read-AlignOptions $effectiveFmax
-                            if ($tFreq -gt 0 -and $tFreq -ne $curFmax) { $curFmax = Set-FMaxVerified $cpu ([uint32]$tFreq) }
+                            if ($tFreq -gt 0 -and $tFreq -ne $curFmax) { $curFmax = Set-FMaxVerified $cpu ([uint32]$tFreq); $fmaxChangedForAlign = $true }
                             $autoStartCO = Invoke-AutoVidAlign -Cpu $cpu -AlignBaseWorstCO $ao.BaseWorstCO -AlignParkCO $ao.ParkCO
+                            $fmaxChangedForAlign = $false
                         } elseif ($realign -eq '') {
                             $autoStartCO = [int[]]$bl.AlignedCO
                         } else { continue }
@@ -1864,27 +2006,36 @@ try {
                         $goAlign = (Read-SafeLine '  确认开始对齐并自动寻优？(Y/回车=开始，0=取消)').ToUpperInvariant()
                         if ($goAlign -eq '0') { continue }
                         $ao = Read-AlignOptions $effectiveFmax
-                        if ($tFreq -gt 0 -and $tFreq -ne $curFmax) { $curFmax = Set-FMaxVerified $cpu ([uint32]$tFreq) }
+                        if ($tFreq -gt 0 -and $tFreq -ne $curFmax) { $curFmax = Set-FMaxVerified $cpu ([uint32]$tFreq); $fmaxChangedForAlign = $true }
                         $autoStartCO = Invoke-AutoVidAlign -Cpu $cpu -AlignBaseWorstCO $ao.BaseWorstCO -AlignParkCO $ao.ParkCO
+                        $fmaxChangedForAlign = $false
                     }
 
                     if ($null -ne $autoStartCO) {
                         Invoke-AutoTunePipeline -Cpu $cpu -InitCO ([int[]]$autoStartCO) -TargetMHz $tFreq -STest 'BKT' -SIters $ScreenIters -FMin $FinalMinutes -StepVal $Step
                     }
                 } catch {
+                    if ($fmaxChangedForAlign) { [void](Restore-FMaxToBefore -Cpu $cpu -BeforeMHz $origFmax) }
                     Write-SyncLog ('MENU1_ERROR: ' + $_.Exception.Message) ([ConsoleColor]::Red)
                 }
                 [void](Read-Host "`n按回车返回主菜单")
             }
             '2' {
+                $origFmax = [uint32]$curFmax
+                $fmaxChanged = $false
                 try {
                     Write-Host ''
-                    $inFreq = Read-IntInRange "对齐前目标 Fmax MHz [回车保持 ${curFmax}, 范围 $($script:MinFmaxMHz)~$($script:MaxFmaxMHz)]" $script:MinFmaxMHz $script:MaxFmaxMHz -AllowEmpty
+                    $inFreq = Read-FmaxInput -LabelPrefix '对齐前目标 Fmax MHz' -CurrentFmax $curFmax
                     $effFmax = if ($null -ne $inFreq) { [int]$inFreq } else { $curFmax }
                     $ao = Read-AlignOptions $effFmax
-                    if ($null -ne $inFreq) { [void](Set-FMaxVerified $cpu ([uint32]$inFreq)) }
+                    if ($null -ne $inFreq -and [int]$inFreq -ne $curFmax) {
+                        [void](Set-FMaxVerified $cpu ([uint32]$inFreq))
+                        $fmaxChanged = $true
+                    }
                     [void](Invoke-AutoVidAlign -Cpu $cpu -AlignBaseWorstCO $ao.BaseWorstCO -AlignParkCO $ao.ParkCO)
+                    $fmaxChanged = $false
                 } catch {
+                    if ($fmaxChanged) { [void](Restore-FMaxToBefore -Cpu $cpu -BeforeMHz $origFmax) }
                     Write-SyncLog ('MENU2_ERROR: ' + $_.Exception.Message) ([ConsoleColor]::Red)
                 }
                 [void](Read-Host "`n按回车返回主菜单")
@@ -1910,7 +2061,7 @@ try {
                     Write-Host '  [3] 从 profile\ 加载已保存方案并一键应用'
                     Write-Host '  [4] 仅运行一轮 AIDA64 三项终测（CPU+FPU+Cache）'
                     Write-Host '  [5] 查看最近 25 行运行日志（含备用日志）'
-                    Write-Host '  [6] 查看崩盘/失败摘要 (log\crash_history.log)'
+                    Write-Host '  [6] 查看测试失败摘要 (log\crash_history.log)'
                     Write-Host '  [0] 返回主菜单'
                     Write-Host '---------------------------------------------------'
                     $sub = Read-SafeLine '请选择 [0-6]'
@@ -1918,7 +2069,7 @@ try {
                     try {
                         switch ($sub) {
                             '1' {
-                                $inFreq = Read-IntInRange "1) 目标频率 Fmax MHz [回车保持 ${curFmax}, 范围 $($script:MinFmaxMHz)~$($script:MaxFmaxMHz)]" $script:MinFmaxMHz $script:MaxFmaxMHz -AllowEmpty
+                                $inFreq = Read-FmaxInput -LabelPrefix '1) 目标频率 Fmax MHz' -CurrentFmax $curFmax
                                 $tFreq = if ($null -eq $inFreq) { 0 } else { [int]$inFreq }
                                 $activeFmax = if ($tFreq -gt 0) { $tFreq } else { $curFmax }
                                 $sel = Select-COInteractive -CurFmax $activeFmax -CurCO $curCO -Title '2) 选择起始 CO'
@@ -1944,7 +2095,7 @@ try {
                                 }
                             }
                             '2' {
-                                $inFreq = Read-IntInRange "新目标频率 Fmax MHz（回车不改，当前 ${curFmax}, 范围 $($script:MinFmaxMHz)~$($script:MaxFmaxMHz)）" $script:MinFmaxMHz $script:MaxFmaxMHz -AllowEmpty
+                                $inFreq = Read-FmaxInput -LabelPrefix '新目标频率 Fmax MHz' -CurrentFmax $curFmax
                                 if ($null -ne $inFreq) { $curFmax = Set-FMaxVerified $cpu ([uint32]$inFreq) }
                                 $sel = Select-COInteractive -CurFmax $curFmax -CurCO $curCO -Title "修改 $($script:CoreCount) 核 CO"
                                 if ($null -ne $sel) {
@@ -1985,7 +2136,7 @@ try {
                                 [void](Read-Host "`n按回车继续")
                             }
                             '6' {
-                                if (Test-Path -LiteralPath $CrashLogPath) { Get-Content -LiteralPath $CrashLogPath -Tail 30 -Encoding UTF8 } else { Write-Host '暂无崩盘/失败记录。' }
+                                if (Test-Path -LiteralPath $CrashLogPath) { Get-Content -LiteralPath $CrashLogPath -Tail 30 -Encoding UTF8 } else { Write-Host '暂无测试失败记录。' }
                                 [void](Read-Host "`n按回车继续")
                             }
                             '0' { break }
