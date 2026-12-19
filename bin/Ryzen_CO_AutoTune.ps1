@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  Ryzen 9000 (Zen 5) Portable Single-CCD Interactive & CLI CO Auto-Tuner (v1.5.3)
+  Ryzen 9000 (Zen 5) Portable Single-CCD Interactive & CLI CO Auto-Tuner (v1.5.4)
   Architecture mirrors future Rust workspace:
     bin\RyzenCoCore.psm1     -> co-core (pure logic & data contracts, no globals/HW/GUI)
     bin\Ryzen_CO_AutoTune.ps1 -> host layer (storage, SMU adapter, Win32 platform, CLI/menu)
@@ -36,7 +36,7 @@ try {
     [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 } catch {}
 $OutputEncoding = [System.Text.Encoding]::UTF8
-$Host.UI.RawUI.WindowTitle = 'Ryzen 9000 CO 自动调优工具 (v1.5.3)'
+$Host.UI.RawUI.WindowTitle = 'Ryzen 9000 CO 自动调优工具 (v1.5.4)'
 
 # --- Load Pure Domain Core Module ---
 $coreModulePath = Join-Path $PSScriptRoot 'RyzenCoCore.psm1'
@@ -1082,6 +1082,15 @@ function Save-HardwareCaps {
     [void](Write-AtomicSyncFile -Path $HwCapsPath -Content $json -WithBom $false -DurableFlush $true)
 }
 
+function Reset-HardwareCaps {
+    $script:DetectedMinFmaxMHz = 0
+    $script:DetectedMaxFmaxMHz = 0
+    if (Test-Path -LiteralPath $HwCapsPath) {
+        try { Remove-Item -LiteralPath $HwCapsPath -Force -ErrorAction SilentlyContinue } catch {}
+    }
+    Write-SyncLog 'HW_CAPS_RESET: 用户已手动清除 Fmax 上下限记录。' ([ConsoleColor]::DarkCyan)
+}
+
 function Set-FMaxVerified {
     param($Cpu, [uint32]$TargetMHz, [int]$MaxRetries = 3)
     $script:LastFmaxErrorWasClamp = $false
@@ -1153,11 +1162,11 @@ function Set-FMaxVerified {
         if ($clampedTo -lt [int]$TargetMHz) {
             $script:DetectedMaxFmaxMHz = $clampedTo
             Save-HardwareCaps
-            $msg = "当前处理器可设定的 Fmax 最大值为 ${clampedTo} MHz，填入的值 ${TargetMHz} MHz 非法，$rollbackNote（已记录至 profile\hardware_caps.json）"
+            $msg = "当前处理器可设定的 Fmax 最大值为 ${clampedTo} MHz，填入的值 ${TargetMHz} MHz 非法，$rollbackNote"
         } else {
             $script:DetectedMinFmaxMHz = $clampedTo
             Save-HardwareCaps
-            $msg = "当前处理器可设定的 Fmax 最小值为 ${clampedTo} MHz，填入的值 ${TargetMHz} MHz 非法，$rollbackNote（已记录至 profile\hardware_caps.json）"
+            $msg = "当前处理器可设定的 Fmax 最小值为 ${clampedTo} MHz，填入的值 ${TargetMHz} MHz 非法，$rollbackNote"
         }
         Write-SyncLog "SMU_FMAX_CLAMPED: $msg" ([ConsoleColor]::Red)
         throw $msg
@@ -1723,19 +1732,30 @@ function Get-FmaxRangeHint {
 
 function Read-FmaxInput {
     param([string]$LabelPrefix, [int]$CurrentFmax)
+    $offerReset = $false
     while ($true) {
         $hint = Get-FmaxRangeHint
         $prompt = if ($hint) { "$LabelPrefix [回车保持 ${CurrentFmax}, $hint]" } else { "$LabelPrefix [回车保持 ${CurrentFmax}]" }
         $raw = Read-SafeLine $prompt
         if ($raw -eq '') { return $null }
+        if ($offerReset -and $raw.ToUpperInvariant() -eq 'R') {
+            Reset-HardwareCaps
+            $offerReset = $false
+            Write-Host '  已清除旧的上下限记录，请重新输入目标频率。' -ForegroundColor Green
+            continue
+        }
         $parsed = 0
         if (Test-StrictIntValue $raw ([ref]$parsed)) {
             if ($script:DetectedMaxFmaxMHz -gt 0 -and $parsed -gt $script:DetectedMaxFmaxMHz) {
-                Write-Host "  输入非法：当前处理器可设定的 Fmax 最大值为 $($script:DetectedMaxFmaxMHz) MHz，填入的值 $parsed MHz 超出上限（若已改 BIOS PBO，可删除 profile\hardware_caps.json）。" -ForegroundColor Red
+                Write-Host "  输入非法：当前 Fmax 上限为 $($script:DetectedMaxFmaxMHz) MHz，$parsed MHz 超出上限。" -ForegroundColor Red
+                Write-Host "  若刚调整过 BIOS，可输入 R 重置检测；或输入其他数值 / 回车保持 ${CurrentFmax}。" -ForegroundColor DarkGray
+                $offerReset = $true
                 continue
             }
             if ($script:DetectedMinFmaxMHz -gt 0 -and $parsed -lt $script:DetectedMinFmaxMHz) {
-                Write-Host "  输入非法：当前处理器可设定的 Fmax 最小值为 $($script:DetectedMinFmaxMHz) MHz，填入的值 $parsed MHz 低于下限（若已改 BIOS PBO，可删除 profile\hardware_caps.json）。" -ForegroundColor Red
+                Write-Host "  输入非法：当前 Fmax 下限为 $($script:DetectedMinFmaxMHz) MHz，$parsed MHz 低于下限。" -ForegroundColor Red
+                Write-Host "  若刚调整过 BIOS，可输入 R 重置检测；或输入其他数值 / 回车保持 ${CurrentFmax}。" -ForegroundColor DarkGray
+                $offerReset = $true
                 continue
             }
             if ($parsed -ge $script:HardMinFmaxMHz -and $parsed -le $script:HardMaxFmaxMHz) {
@@ -2146,7 +2166,7 @@ try {
         $aidaTip = if ($script:AidaIsAutomationCapable) { $script:AidaProductLabel } else { "$($script:AidaProductLabel) [注意:可能不支持/SST自动烤机]" }
         $slotStr = ($script:CoreSlots -join ',')
         Write-Host '================================================================' -ForegroundColor Cyan
-        Write-Host '   Ryzen 9000 (Zen 5) CO 自动调优工具 (v1.5.3 · 单CCD动态适配)' -ForegroundColor Cyan
+        Write-Host '   Ryzen 9000 (Zen 5) CO 自动调优工具 (v1.5.4 · 单CCD动态适配)' -ForegroundColor Cyan
         Write-Host '================================================================' -ForegroundColor Cyan
         Write-Host ("  CPU 型号  : $($cpu.info.cpuName) ($($script:CoreCount) 核, 物理槽位 [$slotStr])")
         Write-Host ("  当前 Fmax : ${curFmax} MHz") -ForegroundColor Yellow
