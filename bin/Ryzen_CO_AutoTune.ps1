@@ -44,7 +44,6 @@ $profileDir     = Join-Path $rootDir 'profile'
 $logDir         = Join-Path $rootDir 'log'
 $ycLogDir       = Join-Path $logDir  'yc_runs'
 $crashDir       = Join-Path $logDir  'crashes'
-$backupDir      = Join-Path $logDir  'backups'
 $toolsDir       = Join-Path $rootDir 'tools'
 
 $DllPath        = Join-Path $toolsDir   'SMUDebugTool\ZenStates-Core.dll'
@@ -57,11 +56,10 @@ $CrashLogPath   = Join-Path $logDir     'crash_history.log'
 $JournalPath    = Join-Path $logDir     'events_journal.jsonl'
 $ActiveRunPath  = Join-Path $logDir     'active_run.json'
 $HistCsv        = Join-Path $profileDir 'history_profiles.csv'
-$HistHashFile   = Join-Path $logDir     'history_csv.sha256'
 $AlignedProfile = Join-Path $profileDir 'aligned_base.json'
 $BestScreenFile = Join-Path $profileDir 'best_screened.json'
 
-foreach ($d in @($profileDir, $logDir, $ycLogDir, $crashDir, $backupDir)) {
+foreach ($d in @($profileDir, $logDir, $ycLogDir, $crashDir)) {
     New-Item -ItemType Directory -Path $d -Force | Out-Null
 }
 
@@ -244,17 +242,6 @@ function Sanitize-CsvText([string]$s) {
     return (($s -replace '[\r\n"]+', ' ') -replace ',', ';').Trim()
 }
 
-function Get-FileSha256([string]$path) {
-    try {
-        if (-not (Test-Path $path)) { return '' }
-        $sha = [System.Security.Cryptography.SHA256]::Create()
-        $bytes = [System.IO.File]::ReadAllBytes($path)
-        $hash = $sha.ComputeHash($bytes)
-        $sha.Dispose()
-        return ([BitConverter]::ToString($hash) -replace '-', '')
-    } catch { return '' }
-}
-
 function Test-ValidCO($co) {
     if ($null -eq $co) { return $false }
     if ($co.Count -ne 8) { return $false }
@@ -362,7 +349,6 @@ function Import-LegacyCsvToJournalIfNeeded {
         }
         if ($sb.Length -gt 0) {
             [void](Write-AtomicSyncFile -path $JournalPath -content $sb.ToString() -withBom $false)
-            [void](Write-AtomicSyncFile -path $HistHashFile -content (Get-FileSha256 $HistCsv) -withBom $false)
         }
     } catch {}
 }
@@ -371,19 +357,7 @@ function Sync-HistoryCsvFromJournal {
     $records = @(Read-JournalRecords)
     if ($records.Count -eq 0) { return }
 
-    # Backup history_profiles.csv if externally modified since our last write
-    if (Test-Path $HistCsv) {
-        $curHash = Get-FileSha256 $HistCsv
-        $lastHash = if (Test-Path $HistHashFile) { (Get-Content -Path $HistHashFile -Raw -Encoding UTF8 -ErrorAction SilentlyContinue).Trim() } else { '' }
-        if ($lastHash -and $curHash -and ($curHash -ne $lastHash)) {
-            $bkName = 'history_profiles_{0}.csv' -f (Get-Date -Format 'yyyyMMdd_HHmmss')
-            try {
-                Copy-Item -Path $HistCsv -Destination (Join-Path $backupDir $bkName) -Force -ErrorAction Stop
-                Write-SyncLog ("CSV_EXT_EDIT: 检测到 history_profiles.csv 被外部修改，已自动备份至 log\backups\$bkName 并从权威账本重建。") ([ConsoleColor]::Yellow)
-            } catch {}
-        }
-    }
-
+    # Always overwrite CSV cleanly from authoritative journal (external edits are untrusted and discarded)
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.AppendLine('Timestamp,Status,Fmax_MHz,C0,C1,C2,C3,C4,C5,C6,C7,Note')
     foreach ($rec in $records) {
@@ -393,11 +367,10 @@ function Sync-HistoryCsvFromJournal {
 
     $ok = Write-AtomicSyncFile -path $HistCsv -content $sb.ToString() -withBom $true
     if ($ok) {
-        [void](Write-AtomicSyncFile -path $HistHashFile -content (Get-FileSha256 $HistCsv) -withBom $false)
         $script:CsvSyncWarned = $false
     } else {
         if (-not $script:CsvSyncWarned) {
-            Write-SyncLog 'CSV_LOCKED: profile\history_profiles.csv 正被其他程序（如 Excel/WPS）占用，新记录已安全写入权威账本，关闭后自动同步覆盖。' ([ConsoleColor]::Yellow)
+            Write-SyncLog 'CSV_LOCKED: profile\history_profiles.csv 正被其他程序（如 Excel/WPS）占用，新记录已写入权威账本，关闭后将直接完全覆盖。' ([ConsoleColor]::Yellow)
             $script:CsvSyncWarned = $true
         }
     }
@@ -634,30 +607,8 @@ function Resolve-PendingSentinels {
 # --- 4. Baseline & Freeze-Risk Analysis (Reads Authoritative Journal First) ---
 function Get-AllHistoryRecords {
     Import-LegacyCsvToJournalIfNeeded
-    $jRecs = @(Read-JournalRecords)
-    if ($jRecs.Count -gt 0) { return $jRecs }
-
-    # Fallback: per-row tolerant CSV read
-    $list = @()
-    if (-not (Test-Path $HistCsv)) { return $list }
-    try {
-        $rows = @(Import-Csv -Path $HistCsv -Encoding UTF8 -ErrorAction Stop)
-        foreach ($r in $rows) {
-            try {
-                $coArr = [int[]]@([int]$r.C0,[int]$r.C1,[int]$r.C2,[int]$r.C3,[int]$r.C4,[int]$r.C5,[int]$r.C6,[int]$r.C7)
-                if (-not (Test-ValidCO $coArr)) { continue }
-                $list += [pscustomobject]@{
-                    event_id  = ''
-                    timestamp = [string]$r.Timestamp
-                    status    = [string]$r.Status
-                    fmax_mhz  = [int]$r.Fmax_MHz
-                    co        = $coArr
-                    note      = [string]$r.Note
-                }
-            } catch {}
-        }
-    } catch {}
-    return $list
+    # Trust authoritative journal exclusively; CSV is strictly an overwritten output view
+    return @(Read-JournalRecords)
 }
 
 function Get-RecommendedBaseline([int]$targetFmax, [string]$screenTest, [int]$stepVal = 2) {
