@@ -21,7 +21,12 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+try { & chcp.com 65001 >$null 2>&1 } catch {}
+try {
+    [Console]::InputEncoding  = [System.Text.Encoding]::UTF8
+    [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+} catch {}
+$OutputEncoding = [System.Text.Encoding]::UTF8
 $Host.UI.RawUI.WindowTitle = 'Ryzen 9000 CO 自动调优工具 (一键全自动版)'
 
 # --- Portable Relative Paths ---
@@ -43,9 +48,22 @@ foreach ($d in @($profileDir, $logDir, $ycLogDir)) {
     New-Item -ItemType Directory -Path $d -Force | Out-Null
 }
 
-# --- 1. Crash-Safe WriteThrough Disk Helpers (<10KB total SSD write, zero-loss on freeze) ---
+# --- 1. Crash-Safe WriteThrough Disk Helpers (UTF-8 BOM on create for cross-device compatibility) ---
+$script:Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+$script:Utf8Bom   = New-Object System.Text.UTF8Encoding($true)
+
 function Write-SyncFile([string]$path, [string]$content, [bool]$append = $false) {
-    $bytes = [System.Text.Encoding]::UTF8.GetBytes($content)
+    $isNew = (-not $append) -or (-not (Test-Path $path)) -or ((Get-Item $path).Length -eq 0)
+    $rawBytes = $script:Utf8NoBom.GetBytes($content)
+    $bytes = if ($isNew) {
+        $bom = $script:Utf8Bom.GetPreamble()
+        $combined = New-Object byte[] ($bom.Length + $rawBytes.Length)
+        [Array]::Copy($bom, 0, $combined, 0, $bom.Length)
+        [Array]::Copy($rawBytes, 0, $combined, $bom.Length, $rawBytes.Length)
+        $combined
+    } else {
+        $rawBytes
+    }
     $mode = if ($append) { [System.IO.FileMode]::Append } else { [System.IO.FileMode]::Create }
     $fs = New-Object System.IO.FileStream(
         $path, $mode, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite,
@@ -115,7 +133,7 @@ function Get-RecommendedBaseline([int]$targetFmax, [string]$screenTest, [int]$st
     if (-not (Test-Path $HistCsv)) { return [pscustomobject]$res }
 
     try {
-        $rows = @(Import-Csv -Path $HistCsv -ErrorAction Stop | Where-Object { [int]$_.Fmax_MHz -eq $targetFmax })
+        $rows = @(Import-Csv -Path $HistCsv -Encoding UTF8 -ErrorAction Stop | Where-Object { [int]$_.Fmax_MHz -eq $targetFmax })
     } catch {
         return [pscustomobject]$res
     }
@@ -279,7 +297,7 @@ function Set-AllCOVerified($cpu, [int[]]$target, [int]$maxRetries = 3, [bool]$si
         if ($writeOk -and $match) {
             if (-not $silentLog) {
                 Write-SyncLog ('SMU_WRITE_OK (verified) -> ' + (Format-CO $rb)) ([ConsoleColor]::Green)
-                Save-Profile -fileName 'last_applied.json' -fmaxMHz ($cpu.GetFMax()) -co $rb -note 'Last SMU applied'
+                Save-Profile -fileName 'last_applied.json' -fmaxMHz ($cpu.GetFMax()) -co $rb -note '最近一次写入 CPU 的参数'
             }
             return $rb
         }
@@ -299,7 +317,7 @@ function Set-FMaxVerified($cpu, [uint32]$targetMHz, [int]$maxRetries = 3) {
         $rb = $cpu.GetFMax()
         if ($ok -and $rb -eq $targetMHz) {
             Write-SyncLog ("SMU_FMAX_OK (verified) -> ${rb}MHz") ([ConsoleColor]::Green)
-            Save-Profile -fileName 'last_applied.json' -fmaxMHz $rb -co (Read-AllCO $cpu) -note 'Last Fmax applied'
+            Save-Profile -fileName 'last_applied.json' -fmaxMHz $rb -co (Read-AllCO $cpu) -note '最近一次调整目标频率时的参数'
             return $rb
         }
         Write-SyncLog ("SMU_FMAX_MISMATCH attempt=$attempt ok=$ok readback=${rb}MHz retrying...") ([ConsoleColor]::Yellow)
@@ -484,8 +502,8 @@ function Invoke-AutoVidAlign($cpu, [int]$baseWorstCO = -20, [int]$parkCO = -35) 
 
         # Apply final aligned 8-core CO and persist profile
         $finalCO = Set-AllCOVerified $cpu $alignedCO 3 $false
-        Save-Profile -fileName 'aligned_base.json' -fmaxMHz $curFmax -co $finalCO -note ("Aligned to Core${worstCore}=${baseWorstCO} V_ref={0:N4}V" -f $vRef)
-        Append-ProfileHistory -fmaxMHz $curFmax -co $finalCO -status 'ALIGNED_BASE' -note ("Worst=C${worstCore} V_ref={0:N4}V" -f $vRef)
+        Save-Profile -fileName 'aligned_base.json' -fmaxMHz $curFmax -co $finalCO -note ("以最差核 C${worstCore}=${baseWorstCO} 为基准对齐（基准电压 {0:N4}V）" -f $vRef)
+        Append-ProfileHistory -fmaxMHz $curFmax -co $finalCO -status 'ALIGNED_BASE' -note ("最差核 C${worstCore}，基准电压 {0:N4}V" -f $vRef)
         Write-SyncLog ('ALIGN_DONE -> ' + (Format-CO $finalCO) + ' (已存至 profile\aligned_base.json)') ([ConsoleColor]::Green)
         return $finalCO
     } catch {
@@ -739,6 +757,224 @@ function Run-AidaFinal([int]$round, [int[]]$co, [int]$durationMin) {
     }
 }
 
+function Format-StatusCn([string]$status) {
+    switch -Regex ($status) {
+        '^ALIGNED_BASE$'   { return '初始对齐基线' }
+        '^FINAL_STABLE$'   { return '终测已通过' }
+        '^PASS_(.+)$'      { return ($Matches[1] + ' 初筛通过') }
+        '^FAIL_AIDA64$'    { return '终测未通过' }
+        '^FAIL_(.+)$'      { return ($Matches[1] + ' 初筛未通过') }
+        default            { return $status }
+    }
+}
+
+function Format-ProfileNameCn([string]$fileName) {
+    $base = [System.IO.Path]::GetFileNameWithoutExtension($fileName)
+    switch -Regex ($base) {
+        '^aligned_base$'   { return "初始对齐基线 ($base)" }
+        '^best_screened$'  { return "初筛最深安全值 ($base)" }
+        '^last_applied$'   { return "上次已应用 ($base)" }
+        '^stable_(.+)$'    { return "终测稳定快照 ($base)" }
+        default            { return $base }
+    }
+}
+
+function Format-NoteCn([string]$note) {
+    if ([string]::IsNullOrWhiteSpace($note)) { return '' }
+    if ($note -match '^Aligned to Core(\d+)=(-?\d+) V_ref=([\d\.]+V)$') {
+        return "以最差核 C$($Matches[1])=$($Matches[2]) 为基准对齐（基准电压 $($Matches[3])）"
+    }
+    if ($note -match '^Worst=C(\d+) V_ref=([\d\.]+V)$') {
+        return "最差核 C$($Matches[1])，基准电压 $($Matches[2])"
+    }
+    if ($note -match '^Last SMU applied$') { return '最近一次写入 CPU 的参数' }
+    if ($note -match '^Last Fmax applied$') { return '最近一次调整目标频率时的参数' }
+    if ($note -match '^Round\s+(\d+)\b') { return "第 $($Matches[1]) 轮，已通过测试" }
+    if ($note -match '^PASSED AIDA64\s+(\d+)m$') { return "已通过 AIDA64 三项 $($Matches[1]) 分钟终测" }
+    if ($note -match '^Best PASS_(\S+)') { return "$($Matches[1]) 最深已通过测试" }
+    return $note
+}
+
+function Read-IntInRange([string]$prompt, [int]$minVal, [int]$maxVal, [switch]$AllowEmpty) {
+    while ($true) {
+        $raw = (Read-Host $prompt).Trim()
+        if ($AllowEmpty -and $raw -eq '') { return $null }
+        $parsed = 0
+        if ([int]::TryParse($raw, [ref]$parsed) -and $parsed -ge $minVal -and $parsed -le $maxVal) {
+            return $parsed
+        }
+        Write-Host "  输入无效，请输入 $minVal 到 $maxVal 之间的整数$(if($AllowEmpty){'（或直接回车）'})。" -ForegroundColor Red
+    }
+}
+
+function Select-ProfileInteractive([int]$curFmax, [int[]]$curCO) {
+    $onlyCurrentFmax = $false
+    while ($true) {
+        $items = @()
+
+        # 1) Saved JSON snapshots
+        $pFiles = @(Get-ChildItem -Path $profileDir -Filter '*.json' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
+        foreach ($pf in $pFiles) {
+            try {
+                $d = Get-Content -Path $pf.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+                if ($null -eq $d.co -or $d.co.Count -ne 8) { continue }
+                $fm = [int]$d.fmax_mhz
+                if ($onlyCurrentFmax -and $fm -ne $curFmax) { continue }
+                $items += [pscustomobject]@{
+                    Group   = '已保存方案'
+                    Label   = (Format-ProfileNameCn $pf.Name)
+                    Source  = "已保存方案 · $(Format-ProfileNameCn $pf.Name)"
+                    FmaxMHz = $fm
+                    CO      = [int[]]$d.co
+                    Time    = [string]$d.timestamp
+                    Note    = (Format-NoteCn ([string]$d.note))
+                }
+            } catch {}
+        }
+
+        # 2) Historical passed records from history_profiles.csv (latest 10, newest first)
+        if (Test-Path $HistCsv) {
+            try {
+                $rows = @(Import-Csv -Path $HistCsv -Encoding UTF8 -ErrorAction Stop | Where-Object {
+                    $_.Status -match '^(PASS_|FINAL_STABLE$)'
+                })
+                [Array]::Reverse($rows)
+                $taken = 0
+                foreach ($r in $rows) {
+                    if ($taken -ge 10) { break }
+                    $fm = [int]$r.Fmax_MHz
+                    if ($onlyCurrentFmax -and $fm -ne $curFmax) { continue }
+                    $coArr = [int[]]@([int]$r.C0,[int]$r.C1,[int]$r.C2,[int]$r.C3,[int]$r.C4,[int]$r.C5,[int]$r.C6,[int]$r.C7)
+                    $stCn = Format-StatusCn $r.Status
+                    $items += [pscustomobject]@{
+                        Group   = '历史通过记录'
+                        Label   = $stCn
+                        Source  = "历史记录 · $stCn"
+                        FmaxMHz = $fm
+                        CO      = $coArr
+                        Time    = [string]$r.Timestamp
+                        Note    = (Format-NoteCn ([string]$r.Note))
+                    }
+                    $taken++
+                }
+            } catch {}
+        }
+
+        Write-Host ''
+        Write-Host '================ 选择已保存的 CO 方案 ================' -ForegroundColor Cyan
+        Write-Host ("当前硬件: 目标频率 ${curFmax} MHz | 当前 CO: " + (Format-CO $curCO)) -ForegroundColor DarkGray
+        Write-Host '------------------------------------------------------'
+
+        if ($items.Count -eq 0) {
+            Write-Host ($(if($onlyCurrentFmax){"未找到 ${curFmax} MHz 的方案记录，可按 F 显示全部。"}else{'profile\ 目录下暂无已保存或历史通过方案。'})) -ForegroundColor Yellow
+        } else {
+            $lastGroup = ''
+            for ($idx = 0; $idx -lt $items.Count; $idx++) {
+                $it = $items[$idx]
+                if ($it.Group -ne $lastGroup) {
+                    $lastGroup = $it.Group
+                    if ($lastGroup -eq '历史通过记录') {
+                        Write-Host ''
+                        Write-Host '【历史通过记录（按时间倒序，最多显示最近 10 条）】' -ForegroundColor White
+                    } else {
+                        Write-Host '【已保存方案】' -ForegroundColor White
+                    }
+                }
+                Write-Host ("  [{0}] {1} | {2} MHz | {3}" -f ($idx + 1), $it.Label, $it.FmaxMHz, (Format-CO $it.CO))
+                Write-Host ("      时间: {0} | 说明: {1}" -f $it.Time, $it.Note) -ForegroundColor DarkGray
+            }
+        }
+
+        Write-Host '------------------------------------------------------'
+        $filterTip = if ($onlyCurrentFmax) { '[F] 显示全部频率' } else { "[F] 仅看当前频率(${curFmax} MHz)" }
+        $pick = (Read-Host "操作: 输入编号 [1-$($items.Count)] 预览并选中 | $filterTip | [回车] 返回上一级").Trim()
+
+        if ($pick -eq '') { return $null }
+        if ($pick.ToUpperInvariant() -eq 'F') {
+            $onlyCurrentFmax = -not $onlyCurrentFmax
+            continue
+        }
+        $pickIdx = 0
+        if ([int]::TryParse($pick, [ref]$pickIdx) -and $pickIdx -ge 1 -and $pickIdx -le $items.Count) {
+            $chosen = $items[$pickIdx - 1]
+            $fmaxTip = if ($chosen.FmaxMHz -eq $curFmax) { "$($chosen.FmaxMHz) MHz（与当前一致）" } else { "$($chosen.FmaxMHz) MHz（与当前 ${curFmax} MHz 不同）" }
+            Write-Host ''
+            Write-Host ("--- 已选中方案 [$pickIdx] 预览 ---") -ForegroundColor Yellow
+            Write-Host ("  来源    : $($chosen.Source)（$($chosen.Time)）")
+            Write-Host ("  目标频率: $fmaxTip")
+            Write-Host ('  当前 CO : ' + (Format-CO $curCO))
+            Write-Host ('  选中 CO : ' + (Format-CO $chosen.CO)) -ForegroundColor Green
+            $confirm = (Read-Host '确认使用这组参数？(回车/Y=确认，N=重选)').Trim().ToUpperInvariant()
+            if ($confirm -eq '' -or $confirm -eq 'Y') {
+                return $chosen
+            }
+        } else {
+            Write-Host '  无效输入，请重新选择。' -ForegroundColor Red
+        }
+    }
+}
+
+function Select-COInteractive([int]$curFmax, [int[]]$curCO, [string]$title = '设置 CO 参数') {
+    while ($true) {
+        Write-Host ''
+        Write-Host ("--- $title ---") -ForegroundColor Cyan
+        Write-Host ('  当前 CO: ' + (Format-CO $curCO)) -ForegroundColor DarkGray
+        Write-Host '  [1] 沿用当前 CO'
+        Write-Host '  [2] 全部核心同步偏移（负数如 -2 = 加大负压；正数如 2 = 回调减压）'
+        Write-Host '  [3] 全部核心设为同一值（输入一个整数，范围 -50 ~ 0）'
+        Write-Host '  [4] 逐核顺着填 C0~C7（直接回车保留该核原值）'
+        Write-Host '  [5] 从 profile\ 选择已保存方案'
+        Write-Host '  [0] 取消返回'
+        $mode = (Read-Host '请选择 [0-5，回车=1]').Trim()
+        if ($mode -eq '') { $mode = '1' }
+
+        $candidate = $null
+        $chosenFmax = $null
+
+        switch ($mode) {
+            '0' { return $null }
+            '1' { return [pscustomobject]@{ CO = [int[]]$curCO; FmaxMHz = $null } }
+            '2' {
+                $delta = Read-IntInRange '输入同步偏移量（例：-2 加大负压，2 回调减压，范围 -30~30）' -30 30
+                $candidate = [int[]]@(for ($i = 0; $i -lt 8; $i++) { [Math]::Max($MinCO, [Math]::Min($MaxCO, $curCO[$i] + $delta)) })
+            }
+            '3' {
+                $val = Read-IntInRange '输入全核统一 CO 值（范围 -50~0，例：-20）' $MinCO $MaxCO
+                $candidate = [int[]]@(for ($i = 0; $i -lt 8; $i++) { $val })
+            }
+            '4' {
+                Write-Host '  依次输入 C0~C7 的值（范围 -50~0，直接回车保留该核原值）：' -ForegroundColor DarkGray
+                $tmp = @()
+                for ($i = 0; $i -lt 8; $i++) {
+                    $v = Read-IntInRange ("    C$i [当前 $($curCO[$i])] 新值（回车保留）") $MinCO $MaxCO -AllowEmpty
+                    if ($null -eq $v) { $tmp += $curCO[$i] } else { $tmp += [int]$v }
+                }
+                $candidate = [int[]]$tmp
+            }
+            '5' {
+                $picked = Select-ProfileInteractive $curFmax $curCO
+                if ($null -eq $picked) { continue }
+                return [pscustomobject]@{ CO = [int[]]$picked.CO; FmaxMHz = [int]$picked.FmaxMHz }
+            }
+            default {
+                Write-Host '  无效选项，请输入 0-5。' -ForegroundColor Red
+                continue
+            }
+        }
+
+        if ($null -ne $candidate) {
+            Write-Host ''
+            Write-Host '  预览修改结果:' -ForegroundColor Yellow
+            Write-Host ('    修改前: ' + (Format-CO $curCO))
+            Write-Host ('    修改后: ' + (Format-CO $candidate)) -ForegroundColor Green
+            $ok = (Read-Host '  确认使用这组 CO？(回车/Y=确认，N=重选)').Trim().ToUpperInvariant()
+            if ($ok -eq '' -or $ok -eq 'Y') {
+                return [pscustomobject]@{ CO = $candidate; FmaxMHz = $chosenFmax }
+            }
+        }
+    }
+}
+
 function Parse-COInput([string]$inputStr, [int[]]$currentCO) {
     $s = $inputStr.Trim()
     if ($s -eq '') { return $currentCO }
@@ -775,17 +1011,17 @@ function Invoke-AutoTunePipeline($cpu, [int[]]$initCO, [int]$targetMHz, [string]
                 return
             }
             if ($res -ne 'PASS') {
-                Append-ProfileHistory -fmaxMHz $curFmax -co $curCO -status "FAIL_${sTest}" -note "Round $round"
+                Append-ProfileHistory -fmaxMHz $curFmax -co $curCO -status "FAIL_${sTest}" -note "第 $round 轮，未通过测试"
                 $nextCO = for ($i = 0; $i -lt 8; $i++) { [Math]::Min($MaxCO, $curCO[$i] + $stepVal) }
                 Write-SyncLog ("Screen failed -> Backing off +$stepVal and entering Phase 2 (AIDA64 ${fMin}m Final Test)") ([ConsoleColor]::Yellow)
                 $curCO = Set-AllCOVerified $cpu $nextCO
                 break
             }
 
-            Append-ProfileHistory -fmaxMHz $curFmax -co $curCO -status "PASS_${sTest}" -note "Round $round (${sIters} iters)"
+            Append-ProfileHistory -fmaxMHz $curFmax -co $curCO -status "PASS_${sTest}" -note "第 $round 轮，已通过测试"
             $blNow = Get-RecommendedBaseline $curFmax $sTest $stepVal
             if ($blNow.HasBestPass -and (Get-COSum $curCO) -le (Get-COSum $blNow.BestPassCO)) {
-                Save-Profile -fileName 'best_screened.json' -fmaxMHz $curFmax -co $curCO -note "Best PASS_${sTest} (${sIters} iters, sig=$($blNow.AlignedSig))"
+                Save-Profile -fileName 'best_screened.json' -fmaxMHz $curFmax -co $curCO -note "${sTest} 最深已通过测试"
             }
             $wouldBreach = $false
             $nextCO = @()
@@ -811,8 +1047,8 @@ function Invoke-AutoTunePipeline($cpu, [int[]]$initCO, [int]$targetMHz, [string]
             }
             if ($res -eq 'PASS') {
                 $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
-                Save-Profile -fileName "stable_${stamp}.json" -fmaxMHz $curFmax -co $curCO -note "PASSED AIDA64 ${fMin}m"
-                Append-ProfileHistory -fmaxMHz $curFmax -co $curCO -status 'FINAL_STABLE' -note "PASSED AIDA64 ${fMin}m"
+                Save-Profile -fileName "stable_${stamp}.json" -fmaxMHz $curFmax -co $curCO -note "已通过 AIDA64 三项 ${fMin} 分钟终测"
+                Append-ProfileHistory -fmaxMHz $curFmax -co $curCO -status 'FINAL_STABLE' -note "已通过 AIDA64 三项 ${fMin} 分钟终测"
                 Write-SyncLog '================ CONVERGED! ALL TESTS PASSED ================' ([ConsoleColor]::Green)
                 Write-SyncLog ("FINAL Fmax: ${curFmax}MHz | FINAL STABLE CO (请抄进 BIOS): " + (Format-CO $curCO)) ([ConsoleColor]::Green)
                 Write-SyncLog ("已归档至 profile\stable_${stamp}.json 与 profile\history_profiles.csv") ([ConsoleColor]::Green)
@@ -820,7 +1056,7 @@ function Invoke-AutoTunePipeline($cpu, [int[]]$initCO, [int]$targetMHz, [string]
                 break
             }
 
-            Append-ProfileHistory -fmaxMHz $curFmax -co $curCO -status 'FAIL_AIDA64' -note "FinalRound $finalRound"
+            Append-ProfileHistory -fmaxMHz $curFmax -co $curCO -status 'FAIL_AIDA64' -note "终测第 $finalRound 轮，未通过测试"
             if (($curCO | Where-Object { $_ -lt $MaxCO }).Count -eq 0) {
                 Write-SyncLog 'STOP: Even CO=0 failed AIDA64 Final Test! Check RAM/VSOC/BIOS.' ([ConsoleColor]::Red)
                 break
@@ -967,10 +1203,16 @@ try {
 
                     switch ($sub) {
                         '1' {
-                            $inFreq = Read-Host "1) 目标 Fmax MHz [回车保持 ${curFmax}]"
+                            $inFreq = Read-Host "1) 目标频率 Fmax MHz [回车保持 ${curFmax}]"
                             $tFreq  = if ([string]::IsNullOrWhiteSpace($inFreq)) { 0 } else { [int]$inFreq }
-                            $inCO   = Read-Host '2) 起始 CO（回车沿用当前 / +5或-2偏移 / 8个逗号值）'
-                            try { $initCO = Parse-COInput $inCO $curCO } catch { Write-Host $_.Exception.Message -ForegroundColor Red; Read-Host '按回车继续'; continue }
+                            $activeFmax = if ($tFreq -gt 0) { $tFreq } else { $curFmax }
+                            $sel = Select-COInteractive $activeFmax $curCO '2) 选择起始 CO'
+                            if ($null -eq $sel) { continue }
+                            $initCO = [int[]]$sel.CO
+                            if ($null -ne $sel.FmaxMHz -and $sel.FmaxMHz -gt 0 -and $sel.FmaxMHz -ne $activeFmax) {
+                                $syncF = (Read-Host "  所选方案目标频率为 $($sel.FmaxMHz) MHz，与当前 ${activeFmax} MHz 不同。是否同步切换目标频率？(Y=同步 / 回车=仅取 CO)").Trim().ToUpperInvariant()
+                                if ($syncF -eq 'Y') { $tFreq = [int]$sel.FmaxMHz }
+                            }
                             $inTest = Read-Host '3) 试错项目 BKT / VT3 / BBP [默认 BKT]'
                             $sTest  = if ([string]::IsNullOrWhiteSpace($inTest)) { 'BKT' } else { $inTest.Trim().ToUpper() }
                             $inSIters = Read-Host '4) 试错目标完整迭代数（不含第0轮自检）[默认 4]'
@@ -979,6 +1221,8 @@ try {
                             $fMin     = if ([string]::IsNullOrWhiteSpace($inFMin)) { 30 } else { [int]$inFMin }
                             $inStep   = Read-Host '6) 步进值 [默认 2]'
                             $st       = if ([string]::IsNullOrWhiteSpace($inStep)) { 2 } else { [int]$inStep }
+                            Write-Host ''
+                            Write-Host ('  即将开始: 目标频率={0} MHz | 起始 CO={1} | 试错={2}({3}轮) | 终测=AIDA64({4}分钟) | 步进={5}' -f $(if($tFreq -gt 0){$tFreq}else{$curFmax}), (Format-CO $initCO), $sTest, $sIters, $fMin, $st) -ForegroundColor Yellow
                             $go = (Read-Host '确认开跑？输入 Y 开始').Trim().ToUpper()
                             if ($go -eq 'Y') {
                                 Invoke-AutoTunePipeline $cpu $initCO $tFreq $sTest $sIters $fMin $st
@@ -986,29 +1230,28 @@ try {
                             }
                         }
                         '2' {
-                            $inFreq = Read-Host "新目标 Fmax MHz（回车不改，当前 ${curFmax}）"
-                            if (-not [string]::IsNullOrWhiteSpace($inFreq)) { [void](Set-FMaxVerified $cpu ([uint32]$inFreq)) }
-                            $inCO = Read-Host '新 CO（回车不改 / +5或-2偏移 / 8个逗号值）'
-                            if (-not [string]::IsNullOrWhiteSpace($inCO)) {
-                                try { [void](Set-AllCOVerified $cpu (Parse-COInput $inCO $curCO)) }
-                                catch { Write-Host $_.Exception.Message -ForegroundColor Red }
+                            $inFreq = Read-Host "新目标频率 Fmax MHz（回车不改，当前 ${curFmax}）"
+                            if (-not [string]::IsNullOrWhiteSpace($inFreq)) {
+                                $curFmax = Set-FMaxVerified $cpu ([uint32]$inFreq)
+                            }
+                            $sel = Select-COInteractive $curFmax $curCO '修改 8 核 CO'
+                            if ($null -ne $sel) {
+                                if ($null -ne $sel.FmaxMHz -and $sel.FmaxMHz -gt 0 -and $sel.FmaxMHz -ne $curFmax) {
+                                    $syncF = (Read-Host "  所选方案目标频率为 $($sel.FmaxMHz) MHz，与当前 ${curFmax} MHz 不同。是否同步切换目标频率？(Y=同步 / 回车=仅取 CO)").Trim().ToUpperInvariant()
+                                    if ($syncF -eq 'Y') { [void](Set-FMaxVerified $cpu ([uint32]$sel.FmaxMHz)) }
+                                }
+                                [void](Set-AllCOVerified $cpu ([int[]]$sel.CO))
                             }
                             Read-Host '按回车继续'
                         }
                         '3' {
-                            $pFiles = @(Get-ChildItem -Path $profileDir -Filter '*.json' | Sort-Object LastWriteTime -Descending)
-                            if ($pFiles.Count -eq 0) { Write-Host 'profile\ 暂无已保存方案。' -ForegroundColor Yellow }
-                            else {
-                                for ($idx = 0; $idx -lt $pFiles.Count; $idx++) {
-                                    $data = Get-Content $pFiles[$idx].FullName -Raw | ConvertFrom-Json
-                                    Write-Host ("  [$($idx+1)] $($pFiles[$idx].Name) | Fmax=$($data.fmax_mhz)MHz | $($data.co_text) | $($data.note)")
+                            $chosen = Select-ProfileInteractive $curFmax $curCO
+                            if ($null -ne $chosen) {
+                                if ($chosen.FmaxMHz -gt 0 -and $chosen.FmaxMHz -ne $curFmax) {
+                                    $syncF = (Read-Host "  所选方案目标频率为 $($chosen.FmaxMHz) MHz，与当前 ${curFmax} MHz 不同。是否同步切换目标频率？(Y=同步 / 回车=仅应用 CO)").Trim().ToUpperInvariant()
+                                    if ($syncF -eq 'Y') { [void](Set-FMaxVerified $cpu ([uint32]$chosen.FmaxMHz)) }
                                 }
-                                $pick = (Read-Host '输入编号加载应用（回车取消）').Trim()
-                                if ($pick -match '^\d+$' -and [int]$pick -ge 1 -and [int]$pick -le $pFiles.Count) {
-                                    $chosen = Get-Content $pFiles[[int]$pick - 1].FullName -Raw | ConvertFrom-Json
-                                    if ($chosen.fmax_mhz -gt 0) { [void](Set-FMaxVerified $cpu ([uint32]$chosen.fmax_mhz)) }
-                                    [void](Set-AllCOVerified $cpu ([int[]]$chosen.co))
-                                }
+                                [void](Set-AllCOVerified $cpu ([int[]]$chosen.CO))
                             }
                             Read-Host '按回车继续'
                         }
@@ -1021,7 +1264,7 @@ try {
                             Read-Host "`n测试结束，按回车继续"
                         }
                         '5' {
-                            if (Test-Path $LogPath) { Get-Content $LogPath -Tail 25 } else { Write-Host '暂无日志。' }
+                            if (Test-Path $LogPath) { Get-Content $LogPath -Tail 25 -Encoding UTF8 } else { Write-Host '暂无日志。' }
                             Read-Host "`n按回车继续"
                         }
                         '0' { break }
