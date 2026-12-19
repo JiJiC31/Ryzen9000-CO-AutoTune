@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  Ryzen 9000 (Zen 5) Portable Single-CCD Interactive & CLI CO Auto-Tuner (v1.5.5)
+  Ryzen 9000 (Zen 5) Portable Single-CCD Interactive & CLI CO Auto-Tuner (v1.5.6)
   Architecture mirrors future Rust workspace:
     bin\RyzenCoCore.psm1     -> co-core (pure logic & data contracts, no globals/HW/GUI)
     bin\Ryzen_CO_AutoTune.ps1 -> host layer (storage, SMU adapter, Win32 platform, CLI/menu)
@@ -36,7 +36,7 @@ try {
     [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 } catch {}
 $OutputEncoding = [System.Text.Encoding]::UTF8
-$Host.UI.RawUI.WindowTitle = 'Ryzen 9000 CO 自动调优工具 (v1.5.5)'
+$Host.UI.RawUI.WindowTitle = 'Ryzen 9000 CO 自动调优工具 (v1.5.6)'
 
 # --- Load Pure Domain Core Module ---
 $coreModulePath = Join-Path $PSScriptRoot 'RyzenCoCore.psm1'
@@ -480,6 +480,26 @@ function Wait-ReturnPrompt {
     }
 }
 
+function Read-TextShared {
+    param([string]$Path, [System.Text.Encoding]$Encoding = $null, [int]$Retries = 3)
+    if (-not (Test-Path -LiteralPath $Path)) { return '' }
+    if ($null -eq $Encoding) { $Encoding = $script:Utf8NoBom }
+    for ($i = 1; $i -le $Retries; $i++) {
+        $fs = $null; $sr = $null
+        try {
+            $fs = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+            $sr = New-Object System.IO.StreamReader($fs, $Encoding, $true)
+            return $sr.ReadToEnd()
+        } catch {
+            if ($i -lt $Retries) { Start-Sleep -Milliseconds 150 }
+        } finally {
+            if ($null -ne $sr) { $sr.Dispose() }
+            elseif ($null -ne $fs) { $fs.Dispose() }
+        }
+    }
+    return ''
+}
+
 function Save-Profile {
     param([string]$FileName, [int]$FmaxMHz, [int[]]$CO, [string]$Note)
     $obj = [ordered]@{
@@ -661,6 +681,7 @@ function Append-ProfileHistory {
     if ($ok) {
         Invalidate-JournalCache
     } else {
+        Write-SyncLog 'JOURNAL_WRITE_FAIL: 写入权威账本 log\events_journal.jsonl 失败，已暂存至备用日志。' ([ConsoleColor]::Red)
         [void](Write-SyncFile -Path $FallbackLog -Content ("JOURNAL_WRITE_FAIL " + $line) -Append $true -AllowBom $false -DurableFlush $false)
     }
     Sync-HistoryCsvFromJournal
@@ -736,7 +757,7 @@ function Get-RebootEvidence {
                 $ev.HasKP41 = $true; $ev.EventTime = $e.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss')
             } elseif ($e.ProviderName -eq 'Microsoft-Windows-WER-SystemErrorReporting' -and $e.Id -eq 1001) {
                 $ev.HasBugCheck = $true; if (-not $ev.EventTime) { $ev.EventTime = $e.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss') }
-            } elseif ($e.Id -in 1074, 6006) {
+            } elseif (($e.Id -eq 1074 -and $e.ProviderName -eq 'User32') -or ($e.Id -eq 6006 -and $e.ProviderName -eq 'EventLog')) {
                 $ev.HasCleanShutdown = $true; if (-not $ev.EventTime) { $ev.EventTime = $e.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss') }
             }
         }
@@ -834,8 +855,13 @@ function Resolve-PendingSentinels {
                 Write-Host ("  启动时间: $($s.start_time_local) | 项目: $testName | 目标频率: ${fmax} MHz")
                 Write-Host ("  当时参数: $coStr")
                 if ($script:IsInteractiveConsole) {
-                    $ans = (Read-SafeLine '  上次是硬冻屏/蓝屏吗？(Y=补记为硬冻屏失败，N=视为正常关机/重启)').ToUpperInvariant()
-                    if ($ans -eq 'Y') { $recordAsFreeze = $true }
+                    try {
+                        $ans = (Read-SafeLine '  上次是硬冻屏/蓝屏吗？(Y=补记为硬冻屏失败，N=视为正常关机/重启)').ToUpperInvariant()
+                        if ($ans -eq 'Y') { $recordAsFreeze = $true }
+                    } catch {
+                        if (-not (Test-IsReturnMainError $_)) { throw }
+                        Write-SyncLog 'RECOVERY_SKIPPED_BY_USER: 已跳过本次异常重启补记，可在下次启动再确认。' ([ConsoleColor]::Yellow)
+                    }
                 } else {
                     Write-SyncLog 'RECOVERY_NONINTERACTIVE: 无法确认重启原因，仅写入 crash_history.log，不污染权威账本。' ([ConsoleColor]::Yellow)
                 }
@@ -1428,7 +1454,7 @@ function Run-YcScreen {
             Start-Sleep -Seconds 2
             $tick++
             $promptBefore = Get-Date
-            if (Test-UserAbortRequested "试错 $TestName") {
+            if (Test-UserAbortRequested "测试 $TestName") {
                 $userAborted = $true
                 $killReason = 'USER_ABORTED'
                 Stop-ProcessTreeSafe $proc
@@ -1514,8 +1540,8 @@ function Run-YcScreen {
         $whea = Get-WheaCount $start
         $wheaLog = if ($null -eq $whea) { 'N/A' } else { "$whea" }
         $wheaBad = ($null -ne $whea -and $whea -gt 0)
-        $txt = if (Test-Path -LiteralPath $outFile) { [System.IO.File]::ReadAllText($outFile, $script:Utf8NoBom) } else { '' }
-        $errOut = if (Test-Path -LiteralPath $errFile) { [System.IO.File]::ReadAllText($errFile, $script:Utf8NoBom).Trim() } else { '' }
+        $txt = Read-TextShared -Path $outFile -Encoding $script:Utf8NoBom
+        $errOut = (Read-TextShared -Path $errFile -Encoding $script:Utf8NoBom).Trim()
         $errLines = @(Find-YcStressErrors -Text $txt)
         $completedIters = Get-CompletedIterCount -Text $txt -TestName $TestName
         $speeds = @($txt -split "`r?`n" | Where-Object { $_ -match 'Test Speed:' } | ForEach-Object { $_.Trim() })
@@ -1588,6 +1614,7 @@ function Run-AidaFinal {
     $userAborted = $false
     $tick = 0
     $lastWheaCheck = Get-Date
+    $lastWheaVal = $null
 
     Set-CtrlCIntercept $true
     Clear-PendingKeys
@@ -1601,7 +1628,7 @@ function Run-AidaFinal {
 
         [NativeCpuLoad]::Prime()
         for ($g = 0; $g -lt 8; $g++) {
-            if (Test-UserAbortRequested 'AIDA64 三项终测') { $userAborted = $true; break }
+            if (Test-UserAbortRequested 'AIDA64 烤机') { $userAborted = $true; break }
             Start-Sleep -Seconds 2
         }
 
@@ -1609,23 +1636,23 @@ function Run-AidaFinal {
             $elapsed = [int]((Get-Date) - $start).TotalSeconds
             if ($elapsed -ge $durationSec) { break }
 
-            if (Test-UserAbortRequested 'AIDA64 三项终测') { $userAborted = $true; break }
+            if (Test-UserAbortRequested 'AIDA64 烤机') { $userAborted = $true; break }
             if ($proc.HasExited) {
                 $failReason = "AIDA64_EXITED_EARLY (at t=${elapsed}s, Exit=$($proc.ExitCode))"
                 break
             }
 
             $now = Get-Date
-            $whea = $null
             if (($now - $lastWheaCheck).TotalSeconds -ge 12) {
                 $lastWheaCheck = $now
                 $whea = Get-WheaCount $start
+                if ($null -ne $whea) { $lastWheaVal = $whea }
                 if ($null -ne $whea -and $whea -gt 0) {
                     $failReason = "WHEA_DETECTED (count=$whea at t=${elapsed}s)"
                     break
                 }
             }
-            $wheaText = if (-not $script:EventLogAvailable) { 'N/A' } elseif ($null -eq $whea) { '-' } else { "$whea" }
+            $wheaText = if (-not $script:EventLogAvailable) { 'N/A' } elseif ($null -eq $lastWheaVal) { '0' } else { "$lastWheaVal" }
 
             $cpuLoad = [NativeCpuLoad]::SamplePercent()
             $cpuLoadText = if ($cpuLoad -lt 0) { 'N/A' } else { (Format-InvariantDouble $cpuLoad 1) + '%' }
@@ -1990,10 +2017,18 @@ function Invoke-AutoTunePipeline {
         Write-SyncLog '=============================================================='
         Write-SyncLog ("START Stress Pipeline | Cores=$($script:CoreCount) | Fmax=${curFmax}MHz | TargetFreq=${effectiveFmax}MHz | Screen=${STest}(${SIters}iters,Heartbeat=${HeartbeatSec}s) | Final=AIDA64(${FMin}m) | Step=$StepVal") ([ConsoleColor]::White)
 
+        $origFmax = [uint32]$curFmax
+        $pipelineChangedFmax = $false
         if ($TargetMHz -gt 0 -and $TargetMHz -ne $curFmax) {
             $curFmax = Set-FMaxVerified $Cpu ([uint32]$TargetMHz)
+            $pipelineChangedFmax = $true
         }
-        $curCO = Set-AllCOVerified $Cpu $InitCO
+        try {
+            $curCO = Set-AllCOVerified $Cpu $InitCO
+        } catch {
+            if ($pipelineChangedFmax) { [void](Restore-FMaxToBefore -Cpu $Cpu -BeforeMHz $origFmax) }
+            throw
+        }
 
         $round = 0
         while ($true) {
@@ -2225,7 +2260,7 @@ try {
         $aidaTip = if ($script:AidaIsAutomationCapable) { $script:AidaProductLabel } else { "$($script:AidaProductLabel) [注意:可能不支持/SST自动烤机]" }
         $slotStr = ($script:CoreSlots -join ',')
         Write-Host '================================================================' -ForegroundColor Cyan
-        Write-Host '   Ryzen 9000 (Zen 5) CO 自动调优工具 (v1.5.5 · 单CCD动态适配)' -ForegroundColor Cyan
+        Write-Host '   Ryzen 9000 (Zen 5) CO 自动调优工具 (v1.5.6 · 单CCD动态适配)' -ForegroundColor Cyan
         Write-Host '================================================================' -ForegroundColor Cyan
         Write-Host ("  CPU 型号  : $($cpu.info.cpuName) ($($script:CoreCount) 核, 物理槽位 [$slotStr])")
         Write-Host ("  当前 Fmax : ${curFmax} MHz") -ForegroundColor Yellow
@@ -2386,11 +2421,13 @@ try {
                     try {
                         switch ($stabSub) {
                             '1' {
-                                [void](Invoke-StabilityVerifyOnly -Cpu $cpu -SIters $ScreenIters -FMin $FinalMinutes -HbSec $HeartbeatSec)
+                                $svRes = Invoke-StabilityVerifyOnly -Cpu $cpu -SIters $ScreenIters -FMin $FinalMinutes -HbSec $HeartbeatSec
+                                if ($svRes -eq 'ABORTED' -or $svRes -eq 'CANCELLED') { $stabSub = '0'; break }
                                 Wait-ReturnPrompt "`n按回车继续"
                             }
                             '2' {
-                                [void](Invoke-AutoTunePipeline -Cpu $cpu -InitCO ([int[]]$curCO) -TargetMHz 0 -STest 'BKT' -SIters $ScreenIters -FMin $FinalMinutes -StepVal $Step)
+                                $pRes = Invoke-AutoTunePipeline -Cpu $cpu -InitCO ([int[]]$curCO) -TargetMHz 0 -STest 'BKT' -SIters $ScreenIters -FMin $FinalMinutes -StepVal $Step
+                                if ($pRes -eq 'ABORTED' -or $pRes -eq 'CANCELLED') { $stabSub = '0'; break }
                                 Wait-ReturnPrompt "`n按回车继续"
                             }
                             '0' { break }
@@ -2455,18 +2492,19 @@ try {
                                         if ($synced -gt 0) { $tFreq = $synced }
                                     }
                                     $sTest = Read-ScreenTestChoice -DefaultTest $ScreenTest
-                                    $inSIters = Read-IntInRange "4) 试错目标完整迭代数（不含第0轮自检）[默认 $ScreenIters, 范围 1~200]" 1 200 -AllowEmpty
+                                    $inSIters = Read-IntInRange "4) 每档测试轮数（不含第0轮自检）[默认 $ScreenIters, 范围 1~200]" 1 200 -AllowEmpty
                                     $sIters = if ($null -eq $inSIters) { $ScreenIters } else { [int]$inSIters }
-                                    $inFMin = Read-IntInRange "5) AIDA64 三项终测时长（分钟）[默认 $FinalMinutes, 范围 1~1440]" 1 1440 -AllowEmpty
+                                    $inFMin = Read-IntInRange "5) AIDA64 烤机时长（分钟）[默认 $FinalMinutes, 范围 1~1440]" 1 1440 -AllowEmpty
                                     $fMin = if ($null -eq $inFMin) { $FinalMinutes } else { [int]$inFMin }
-                                    $inStep = Read-IntInRange "6) 步进值 [默认 $Step, 范围 1~20]" 1 20 -AllowEmpty
+                                    $inStep = Read-IntInRange "6) 每次调整幅度 [默认 $Step, 范围 1~20]" 1 20 -AllowEmpty
                                     $st = if ($null -eq $inStep) { $Step } else { [int]$inStep }
                                     Write-Host ''
-                                    Write-Host ('  即将开始: 目标={0} MHz | CO={1} | 试错={2}({3}次迭代) | 终测=AIDA64({4}m) | 步进={5}' -f $(if($tFreq -gt 0){$tFreq}else{$curFmax}), (Format-CO $initCO), $sTest, $sIters, $fMin, $st) -ForegroundColor Yellow
+                                    Write-Host ('  即将开始: 目标={0} MHz | CO={1} | 快测={2}({3}轮) | 烤机=AIDA64({4}m) | 调整幅度={5}' -f $(if($tFreq -gt 0){$tFreq}else{$curFmax}), (Format-CO $initCO), $sTest, $sIters, $fMin, $st) -ForegroundColor Yellow
                                     $go = (Read-SafeLine '确认开跑？输入 Y 开始').ToUpperInvariant()
                                     if ($go -eq 'Y') {
                                         $pipeRes = Invoke-AutoTunePipeline -Cpu $cpu -InitCO $initCO -TargetMHz $tFreq -STest $sTest -SIters $sIters -FMin $fMin -StepVal $st
                                         if ($pipeRes -ne 'CANCELLED') { $fmaxCommitted = $true }
+                                        if ($pipeRes -eq 'ABORTED' -or $pipeRes -eq 'CANCELLED') { $sub = '0'; break }
                                         Wait-ReturnPrompt "`n流程结束，按回车继续"
                                     }
                                 } finally {
@@ -2513,8 +2551,10 @@ try {
                                     $curCO = Set-AllCOVerified $cpu ([int[]]$checkedCO)
                                 }
                                 [void][PowerKeepAwake]::SetThreadExecutionState([PowerKeepAwake]::ES_CONTINUOUS -bor [PowerKeepAwake]::ES_SYSTEM_REQUIRED)
-                                try { [void](Run-AidaFinal -Round 1 -FmaxMHz $curFmax -CO $curCO -DurationMin $m) }
+                                $aidaSoloRes = 'FAIL'
+                                try { $aidaSoloRes = Run-AidaFinal -Round 1 -FmaxMHz $curFmax -CO $curCO -DurationMin $m }
                                 finally { [void][PowerKeepAwake]::SetThreadExecutionState([PowerKeepAwake]::ES_CONTINUOUS) }
+                                if ($aidaSoloRes -eq 'ABORTED') { $sub = '0'; break }
                                 Wait-ReturnPrompt "`n测试结束，按回车继续"
                             }
                             '5' {
