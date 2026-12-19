@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  Ryzen 9000 (Zen 5) Portable Single-CCD Interactive & CLI CO Auto-Tuner (v1.5.4)
+  Ryzen 9000 (Zen 5) Portable Single-CCD Interactive & CLI CO Auto-Tuner (v1.5.5)
   Architecture mirrors future Rust workspace:
     bin\RyzenCoCore.psm1     -> co-core (pure logic & data contracts, no globals/HW/GUI)
     bin\Ryzen_CO_AutoTune.ps1 -> host layer (storage, SMU adapter, Win32 platform, CLI/menu)
@@ -36,7 +36,7 @@ try {
     [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 } catch {}
 $OutputEncoding = [System.Text.Encoding]::UTF8
-$Host.UI.RawUI.WindowTitle = 'Ryzen 9000 CO 自动调优工具 (v1.5.4)'
+$Host.UI.RawUI.WindowTitle = 'Ryzen 9000 CO 自动调优工具 (v1.5.5)'
 
 # --- Load Pure Domain Core Module ---
 $coreModulePath = Join-Path $PSScriptRoot 'RyzenCoCore.psm1'
@@ -1285,7 +1285,7 @@ function Invoke-AutoVidAlign {
     $alignCommitted = $false
     $userAborted = $false
     $memCfg = Get-SteadyMemConfig
-    $parkFloor = [Math]::Max($script:MinCOBound, [Math]::Min($AlignParkCO, -42))
+    $parkFloor = [Math]::Max($script:MinCOBound, $AlignParkCO)
 
     # Everything including warmup is inside try..finally so origCO is ALWAYS restored on Ctrl+C/error
     try {
@@ -1793,11 +1793,15 @@ function Read-AndVerifyFmaxInput {
 
 function Read-AlignOptions {
     param([int]$TargetFmax)
+    $parkMin = [Math]::Max(-45, $script:MinCOBound)
+    $parkMax = [Math]::Min(-5, $script:MaxCOBound)
     $recPark = Get-RecommendedSafeParkCO -Records (Get-AllHistoryRecords) -TargetFmax $TargetFmax -DefaultParkCO $ParkCO -CoreCount $script:CoreCount
+    if ($recPark -lt $parkMin) { $recPark = $parkMin }
+    if ($recPark -gt $parkMax) { $recPark = $parkMax }
     $inBase = Read-IntInRange "  最差核基准 CO [回车=$BaseWorstCO, 范围 -40~0]" -40 0 -AllowEmpty
     $baseW = if ($null -eq $inBase) { $BaseWorstCO } else { [int]$inBase }
-    Write-Host '  说明：测量单个核心电压时，程序会先把其余核心临时设为更低的负压值，避免它们干扰测量。' -ForegroundColor DarkGray
-    $inPark = Read-IntInRange "  其余核心临时负压值 [回车=$recPark, 范围 -45~-5]" -45 -5 -AllowEmpty
+    Write-Host '  说明：测量单个核心电压时，其余核心会临时设为该负压值（也作为本次对齐的最低负压下限）。' -ForegroundColor DarkGray
+    $inPark = Read-IntInRange "  其余核心临时负压值 [回车=$recPark, 范围 $parkMin~$parkMax]" $parkMin $parkMax -AllowEmpty
     $pk = if ($null -eq $inPark) { $recPark } else { [int]$inPark }
     if ($pk -gt $baseW) { $pk = $baseW }
     return [pscustomobject]@{ BaseWorstCO = $baseW; ParkCO = $pk }
@@ -1979,7 +1983,7 @@ function Invoke-AutoTunePipeline {
         $checkedCO = Confirm-FreezeRiskIfAny -TargetFmax $effectiveFmax -TargetCO $InitCO -StageLabel "${STest} 初筛"
         if ($null -eq $checkedCO) {
             Write-SyncLog 'PIPELINE_CANCELLED_BY_FREEZE_WARNING' ([ConsoleColor]::Yellow)
-            return
+            return 'CANCELLED'
         }
         $InitCO = [int[]]$checkedCO
 
@@ -1997,7 +2001,7 @@ function Invoke-AutoTunePipeline {
             $res = Run-YcScreen -Round $round -FmaxMHz $curFmax -CO $curCO -TestName $STest -TargetIters $SIters -HeartbeatSec $HeartbeatSec
             if ($res -eq 'ABORTED') {
                 Write-SyncLog 'PIPELINE_ABORTED_BY_USER (保持当前 CO，返回主菜单)' ([ConsoleColor]::Yellow)
-                return
+                return 'ABORTED'
             }
             if ($res -ne 'PASS') {
                 Append-ProfileHistory -FmaxMHz $curFmax -CO $curCO -Status "FAIL_${STest}" -Note "第 $round 轮，未通过测试"
@@ -2039,7 +2043,7 @@ function Invoke-AutoTunePipeline {
             $res = Run-AidaFinal -Round $finalRound -FmaxMHz $curFmax -CO $curCO -DurationMin $FMin
             if ($res -eq 'ABORTED') {
                 Write-SyncLog 'PIPELINE_ABORTED_BY_USER (保持当前 CO，返回主菜单)' ([ConsoleColor]::Yellow)
-                return
+                return 'ABORTED'
             }
             if ($res -eq 'PASS') {
                 $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
@@ -2049,18 +2053,73 @@ function Invoke-AutoTunePipeline {
                 Write-SyncLog ("FINAL Fmax: ${curFmax}MHz | FINAL STABLE CO (请抄进 BIOS): " + (Format-CO $curCO)) ([ConsoleColor]::Green)
                 Write-SyncLog "已归档至 profile\stable_${stamp}.json 与 profile\history_profiles.csv" ([ConsoleColor]::Green)
                 Write-SyncLog '=============================================================' ([ConsoleColor]::Green)
-                break
+                return 'DONE'
             }
 
             Append-ProfileHistory -FmaxMHz $curFmax -CO $curCO -Status 'FAIL_AIDA64' -Note "终测第 $finalRound 轮，未通过测试"
             if ((@($curCO | Where-Object { $_ -lt $script:MaxCOBound })).Count -eq 0) {
                 Write-SyncLog 'STOP: Even CO=0 failed AIDA64 Final Test! Check RAM/VSOC/BIOS.' ([ConsoleColor]::Red)
-                break
+                return 'DONE'
             }
             $nextCO = [int[]]@(for ($i = 0; $i -lt $script:CoreCount; $i++) { [Math]::Min($script:MaxCOBound, $curCO[$i] + $StepVal) })
             Write-SyncLog "Final test failed -> Backing off +$StepVal and re-running ${FMin}m AIDA64 Final Test" ([ConsoleColor]::Yellow)
             $curCO = Set-AllCOVerified $Cpu $nextCO
         }
+    } finally {
+        [void][PowerKeepAwake]::SetThreadExecutionState([PowerKeepAwake]::ES_CONTINUOUS)
+    }
+}
+
+function Invoke-StabilityVerifyOnly {
+    param($Cpu, [int]$SIters, [int]$FMin, [int]$HbSec)
+    [void][PowerKeepAwake]::SetThreadExecutionState([PowerKeepAwake]::ES_CONTINUOUS -bor [PowerKeepAwake]::ES_SYSTEM_REQUIRED)
+    try {
+        $curFmax = [int]$Cpu.GetFMax()
+        $curCO = Read-AllCO $Cpu
+        $checkedCO = Confirm-FreezeRiskIfAny -TargetFmax $curFmax -TargetCO $curCO -StageLabel '当前参数稳定性测试'
+        if ($null -eq $checkedCO) {
+            Write-SyncLog 'VERIFY_CANCELLED_BY_FREEZE_WARNING' ([ConsoleColor]::Yellow)
+            return 'CANCELLED'
+        }
+        if ((Format-CO $checkedCO) -ne (Format-CO $curCO)) {
+            $curCO = Set-AllCOVerified $Cpu ([int[]]$checkedCO)
+        }
+
+        Write-SyncLog '=============================================================='
+        Write-SyncLog ("START Stability Verify Only | Fmax=${curFmax}MHz | BKT(${SIters}iters) -> AIDA64(${FMin}m) | 不自动改动 CO | " + (Format-CO $curCO)) ([ConsoleColor]::White)
+
+        $res1 = Run-YcScreen -Round 1 -FmaxMHz $curFmax -CO $curCO -TestName 'BKT' -TargetIters $SIters -HeartbeatSec $HbSec
+        if ($res1 -eq 'ABORTED') {
+            Write-SyncLog 'VERIFY_ABORTED_BY_USER (当前 CO 未改动)' ([ConsoleColor]::Yellow)
+            return 'ABORTED'
+        }
+        if ($res1 -ne 'PASS') {
+            Append-ProfileHistory -FmaxMHz $curFmax -CO $curCO -Status 'FAIL_BKT' -Note '仅测当前参数：BKT 未通过'
+            Write-SyncLog 'BKT 未通过，已停止后续 AIDA64 烤机（当前负压未改动）。' ([ConsoleColor]::Red)
+            return 'FAIL'
+        }
+
+        Append-ProfileHistory -FmaxMHz $curFmax -CO $curCO -Status 'PASS_BKT' -Note '仅测当前参数：BKT 已通过'
+        Write-SyncLog "BKT 已通过，开始 AIDA64 烤机（${FMin} 分钟）..." ([ConsoleColor]::Green)
+
+        $res2 = Run-AidaFinal -Round 1 -FmaxMHz $curFmax -CO $curCO -DurationMin $FMin
+        if ($res2 -eq 'ABORTED') {
+            Write-SyncLog 'VERIFY_ABORTED_BY_USER (当前 CO 未改动)' ([ConsoleColor]::Yellow)
+            return 'ABORTED'
+        }
+        if ($res2 -ne 'PASS') {
+            Append-ProfileHistory -FmaxMHz $curFmax -CO $curCO -Status 'FAIL_AIDA64' -Note '仅测当前参数：AIDA64 未通过'
+            Write-SyncLog 'AIDA64 烤机未通过（当前负压未改动）。' ([ConsoleColor]::Red)
+            return 'FAIL'
+        }
+
+        $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+        Save-Profile -FileName "stable_${stamp}.json" -FmaxMHz $curFmax -CO $curCO -Note "仅测当前参数：通过 BKT ${SIters} 轮 + AIDA64 ${FMin} 分钟"
+        Append-ProfileHistory -FmaxMHz $curFmax -CO $curCO -Status 'FINAL_STABLE' -Note "仅测当前参数：通过 BKT ${SIters} 轮 + AIDA64 ${FMin} 分钟"
+        Write-SyncLog '================ 当前参数稳定性测试全部通过 ================' ([ConsoleColor]::Green)
+        Write-SyncLog ("STABLE Fmax: ${curFmax}MHz | CO: " + (Format-CO $curCO)) ([ConsoleColor]::Green)
+        Write-SyncLog '============================================================' ([ConsoleColor]::Green)
+        return 'PASS'
     } finally {
         [void][PowerKeepAwake]::SetThreadExecutionState([PowerKeepAwake]::ES_CONTINUOUS)
     }
@@ -2166,7 +2225,7 @@ try {
         $aidaTip = if ($script:AidaIsAutomationCapable) { $script:AidaProductLabel } else { "$($script:AidaProductLabel) [注意:可能不支持/SST自动烤机]" }
         $slotStr = ($script:CoreSlots -join ',')
         Write-Host '================================================================' -ForegroundColor Cyan
-        Write-Host '   Ryzen 9000 (Zen 5) CO 自动调优工具 (v1.5.4 · 单CCD动态适配)' -ForegroundColor Cyan
+        Write-Host '   Ryzen 9000 (Zen 5) CO 自动调优工具 (v1.5.5 · 单CCD动态适配)' -ForegroundColor Cyan
         Write-Host '================================================================' -ForegroundColor Cyan
         Write-Host ("  CPU 型号  : $($cpu.info.cpuName) ($($script:CoreCount) 核, 物理槽位 [$slotStr])")
         Write-Host ("  当前 Fmax : ${curFmax} MHz") -ForegroundColor Yellow
@@ -2182,11 +2241,12 @@ try {
         Write-Host '----------------------------------------------------------------'
         Write-Host '  [1] 一键自动调优     （自动对齐 -> BKT快测 -> 最终稳定性测试）' -ForegroundColor White
         Write-Host '  [2] 分核负压对齐电压 （按最差和基准对齐电压）'
-        Write-Host '  [3] 自定义模式       （手动修改参数与方案等）'
+        Write-Host '  [3] 自动稳定性测试   （测当前参数稳定性，或直接寻找极限负压）'
+        Write-Host '  [4] 自定义模式       （手动改参数、换方案、看记录）'
         Write-Host '  [0] 退出'
         Write-Host '----------------------------------------------------------------'
         try {
-            $choice = Read-SafeLine '请选择 [0-3]' -AtMainMenu
+            $choice = Read-SafeLine '请选择 [0-4]' -AtMainMenu
         } catch {
             if (Test-IsExitAppError $_) { break }
             if (Test-IsReturnMainError $_) { continue }
@@ -2230,7 +2290,7 @@ try {
                         if ($opt -eq 'R') {
                             $ao = Read-AlignOptions $effectiveFmax
                             $autoStartCO = Invoke-AutoVidAlign -Cpu $cpu -AlignBaseWorstCO $ao.BaseWorstCO -AlignParkCO $ao.ParkCO
-                            $fmaxCommitted = $true
+                            if ($null -ne $autoStartCO) { $fmaxCommitted = $true }
                         } elseif ($opt -eq 'B' -and $bl.HasAlignedBase) {
                             $autoStartCO = [int[]]$bl.AlignedCO
                         } elseif ($opt -eq 'N' -and $null -ne $bl.NextDeeperCO -and -not $bl.NextAlreadyFailed) {
@@ -2248,7 +2308,7 @@ try {
                         if ($realign -eq 'R') {
                             $ao = Read-AlignOptions $effectiveFmax
                             $autoStartCO = Invoke-AutoVidAlign -Cpu $cpu -AlignBaseWorstCO $ao.BaseWorstCO -AlignParkCO $ao.ParkCO
-                            $fmaxCommitted = $true
+                            if ($null -ne $autoStartCO) { $fmaxCommitted = $true }
                         } elseif ($realign -eq '') {
                             $autoStartCO = [int[]]$bl.AlignedCO
                         } else { continue }
@@ -2258,12 +2318,12 @@ try {
                         if ($goAlign -eq '0') { continue }
                         $ao = Read-AlignOptions $effectiveFmax
                         $autoStartCO = Invoke-AutoVidAlign -Cpu $cpu -AlignBaseWorstCO $ao.BaseWorstCO -AlignParkCO $ao.ParkCO
-                        $fmaxCommitted = $true
+                        if ($null -ne $autoStartCO) { $fmaxCommitted = $true }
                     }
 
                     if ($null -ne $autoStartCO) {
-                        $fmaxCommitted = $true
-                        Invoke-AutoTunePipeline -Cpu $cpu -InitCO ([int[]]$autoStartCO) -TargetMHz $tFreq -STest 'BKT' -SIters $ScreenIters -FMin $FinalMinutes -StepVal $Step
+                        $pipeRes = Invoke-AutoTunePipeline -Cpu $cpu -InitCO ([int[]]$autoStartCO) -TargetMHz $tFreq -STest 'BKT' -SIters $ScreenIters -FMin $FinalMinutes -StepVal $Step
+                        if ($pipeRes -ne 'CANCELLED') { $fmaxCommitted = $true }
                     }
                 } catch {
                     if (Test-IsReturnMainError $_) { continue }
@@ -2285,8 +2345,8 @@ try {
                     $effFmax = $fmaxReq.AppliedMHz
                     $fmaxChanged = $fmaxReq.Changed
                     $ao = Read-AlignOptions $effFmax
-                    [void](Invoke-AutoVidAlign -Cpu $cpu -AlignBaseWorstCO $ao.BaseWorstCO -AlignParkCO $ao.ParkCO)
-                    $fmaxCommitted = $true
+                    $alignRes = Invoke-AutoVidAlign -Cpu $cpu -AlignBaseWorstCO $ao.BaseWorstCO -AlignParkCO $ao.ParkCO
+                    if ($null -ne $alignRes) { $fmaxCommitted = $true }
                 } catch {
                     if (Test-IsReturnMainError $_) { continue }
                     Write-SyncLog ('MENU2_ERROR: ' + $_.Exception.Message) ([ConsoleColor]::Red)
@@ -2310,17 +2370,64 @@ try {
                         Wait-ReturnPrompt '按回车返回主菜单'
                         break
                     }
-                    Write-Host '================ 自定义模式（高级）================' -ForegroundColor Yellow
+                    Write-Host '================ 自动稳定性测试 ================' -ForegroundColor Cyan
                     Write-Host ("  当前: ${curFmax} MHz | " + (Format-CO $curCO)) -ForegroundColor DarkGray
-                    Write-Host '---------------------------------------------------'
-                    Write-Host '  [1] 自定义自动寻优（自选 CO / 测试项 / 迭代数 / 步进）'
-                    Write-Host '  [2] 手动修改目标频率 (Fmax) 或各核 CO'
-                    Write-Host '  [3] 从 profile\ 加载已保存方案并一键应用'
-                    Write-Host '  [4] 仅运行一轮 AIDA64 三项终测（CPU+FPU+Cache）'
-                    Write-Host '  [5] 查看最近 25 行运行日志（含备用日志）'
-                    Write-Host '  [6] 查看测试失败摘要 (log\crash_history.log)'
+                    Write-Host '------------------------------------------------'
+                    Write-Host "  [1] 仅测试当前参数稳定性（BKT ${ScreenIters}轮 + AIDA64 ${FinalMinutes}分钟，不改负压）"
+                    Write-Host '  [2] 寻找极限负压稳定性测试（跳过对齐，从当前参数继续往下测）'
                     Write-Host '  [0] 返回主菜单'
-                    Write-Host '---------------------------------------------------'
+                    Write-Host '------------------------------------------------'
+                    try {
+                        $stabSub = Read-SafeLine '请选择 [0-2]'
+                    } catch {
+                        if (Test-IsReturnMainError $_) { break }
+                        throw
+                    }
+                    try {
+                        switch ($stabSub) {
+                            '1' {
+                                [void](Invoke-StabilityVerifyOnly -Cpu $cpu -SIters $ScreenIters -FMin $FinalMinutes -HbSec $HeartbeatSec)
+                                Wait-ReturnPrompt "`n按回车继续"
+                            }
+                            '2' {
+                                [void](Invoke-AutoTunePipeline -Cpu $cpu -InitCO ([int[]]$curCO) -TargetMHz 0 -STest 'BKT' -SIters $ScreenIters -FMin $FinalMinutes -StepVal $Step)
+                                Wait-ReturnPrompt "`n按回车继续"
+                            }
+                            '0' { break }
+                            default { Write-Host '无效输入。' -ForegroundColor Red; Start-Sleep -Seconds 1 }
+                        }
+                    } catch {
+                        if (Test-IsReturnMainError $_) { break }
+                        Write-SyncLog ('MENU3_ERROR: ' + $_.Exception.Message) ([ConsoleColor]::Red)
+                        Wait-ReturnPrompt "`n操作出错，按回车继续"
+                    }
+                    if ($stabSub -eq '0') { break }
+                }
+            }
+            '4' {
+                while ($true) {
+                    Clear-Host
+                    $curFmax = 0
+                    $curCO = @()
+                    try {
+                        $curFmax = $cpu.GetFMax()
+                        $curCO   = Read-AllCO $cpu
+                    } catch {
+                        Write-SyncLog ('MENU4_READ_ERROR: ' + $_.Exception.Message) ([ConsoleColor]::Red)
+                        Wait-ReturnPrompt '按回车返回主菜单'
+                        break
+                    }
+                    Write-Host '================ 自定义模式 ================' -ForegroundColor Yellow
+                    Write-Host ("  当前: ${curFmax} MHz | " + (Format-CO $curCO)) -ForegroundColor DarkGray
+                    Write-Host '--------------------------------------------'
+                    Write-Host '  [1] 自定参数跑自动调优（自选测试项目、轮数和调整幅度）'
+                    Write-Host '  [2] 手动改频率或各核负压'
+                    Write-Host '  [3] 切换以前保存的参数方案'
+                    Write-Host '  [4] 单独跑一次 AIDA64 烤机（CPU + FPU + Cache）'
+                    Write-Host '  [5] 查看最近的运行记录'
+                    Write-Host '  [6] 查看历史失败记录'
+                    Write-Host '  [0] 返回主菜单'
+                    Write-Host '--------------------------------------------'
                     try {
                         $sub = Read-SafeLine '请选择 [0-6]'
                     } catch {
@@ -2358,8 +2465,8 @@ try {
                                     Write-Host ('  即将开始: 目标={0} MHz | CO={1} | 试错={2}({3}次迭代) | 终测=AIDA64({4}m) | 步进={5}' -f $(if($tFreq -gt 0){$tFreq}else{$curFmax}), (Format-CO $initCO), $sTest, $sIters, $fMin, $st) -ForegroundColor Yellow
                                     $go = (Read-SafeLine '确认开跑？输入 Y 开始').ToUpperInvariant()
                                     if ($go -eq 'Y') {
-                                        $fmaxCommitted = $true
-                                        Invoke-AutoTunePipeline -Cpu $cpu -InitCO $initCO -TargetMHz $tFreq -STest $sTest -SIters $sIters -FMin $fMin -StepVal $st
+                                        $pipeRes = Invoke-AutoTunePipeline -Cpu $cpu -InitCO $initCO -TargetMHz $tFreq -STest $sTest -SIters $sIters -FMin $fMin -StepVal $st
+                                        if ($pipeRes -ne 'CANCELLED') { $fmaxCommitted = $true }
                                         Wait-ReturnPrompt "`n流程结束，按回车继续"
                                     }
                                 } finally {
@@ -2383,8 +2490,17 @@ try {
                             '3' {
                                 $chosen = Select-ProfileInteractive -CurFmax $curFmax -CurCO $curCO
                                 if ($null -ne $chosen) {
-                                    [void](Confirm-FmaxSync -Cpu $cpu -CurrentFmax $curFmax -SelectedFmax ([int]$chosen.FmaxMHz) -ApplyImmediately)
-                                    [void](Set-AllCOVerified $cpu ([int[]]$chosen.CO))
+                                    $origFmax = [uint32]$curFmax
+                                    $syncedFmax = Confirm-FmaxSync -Cpu $cpu -CurrentFmax $curFmax -SelectedFmax ([int]$chosen.FmaxMHz) -ApplyImmediately
+                                    $coApplied = $false
+                                    try {
+                                        [void](Set-AllCOVerified $cpu ([int[]]$chosen.CO))
+                                        $coApplied = $true
+                                    } finally {
+                                        if ($syncedFmax -gt 0 -and -not $coApplied) {
+                                            [void](Restore-FMaxToBefore -Cpu $cpu -BeforeMHz $origFmax)
+                                        }
+                                    }
                                 }
                                 Wait-ReturnPrompt '按回车继续'
                             }
@@ -2417,7 +2533,7 @@ try {
                         }
                     } catch {
                         if (Test-IsReturnMainError $_) { break }
-                        Write-SyncLog ('MENU3_ERROR: ' + $_.Exception.Message) ([ConsoleColor]::Red)
+                        Write-SyncLog ('MENU4_ERROR: ' + $_.Exception.Message) ([ConsoleColor]::Red)
                         Wait-ReturnPrompt "`n操作出错，按回车继续"
                     }
                     if ($sub -eq '0') { break }
