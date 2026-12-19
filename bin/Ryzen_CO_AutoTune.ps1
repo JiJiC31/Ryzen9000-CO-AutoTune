@@ -2193,8 +2193,18 @@ if (-not (Test-IsAdministrator)) {
     Write-Host '错误：请以管理员身份运行此工具（读写 SMU 寄存器需要管理员权限）。' -ForegroundColor Red
     exit 3
 }
-if (-not (Test-Path -LiteralPath $DllPath)) { Write-Host "找不到 tools\SMUDebugTool\ZenStates-Core.dll" -ForegroundColor Red; if ($script:IsInteractiveConsole) { [void](Read-Host '按回车退出') }; exit 1 }
-if (-not (Test-Path -LiteralPath $YcExe))   { Write-Host "找不到 tools\y-cruncher\y-cruncher.exe" -ForegroundColor Red; if ($script:IsInteractiveConsole) { [void](Read-Host '按回车退出') }; exit 1 }
+if (-not (Test-Path -LiteralPath $DllPath)) {
+    Write-Host '找不到 tools\SMUDebugTool\ZenStates-Core.dll' -ForegroundColor Red
+    Write-Host '请从 https://github.com/irusanov/SMUDebugTool/releases 下载解压到 tools\SMUDebugTool\（确保 ZenStates-Core.dll 直接在该目录下）。' -ForegroundColor Yellow
+    if ($script:IsInteractiveConsole) { [void](Read-Host '按回车退出') }
+    exit 1
+}
+if (-not (Test-Path -LiteralPath $YcExe)) {
+    Write-Host '找不到 tools\y-cruncher\y-cruncher.exe' -ForegroundColor Red
+    Write-Host '请从 http://www.numberworld.org/y-cruncher/#Download 下载解压到 tools\y-cruncher\（确保 y-cruncher.exe 直接在该目录下）。' -ForegroundColor Yellow
+    if ($script:IsInteractiveConsole) { [void](Read-Host '按回车退出') }
+    exit 1
+}
 
 # AIDA64 is optional (BYO, mirrors CoreCycler's approach to avoid redistribution issues)
 $script:AidaAvailable = Test-Path -LiteralPath $AidaExe
