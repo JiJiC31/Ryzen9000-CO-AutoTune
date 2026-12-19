@@ -1,8 +1,12 @@
 # Ryzen 9000 CO AutoTune
 
-一个给 **AMD Ryzen 9000（Zen 5）单 CCD** 处理器用的 Curve Optimizer（分核负压）小工具，用 PowerShell 写成。支持按负载 `VID` 自动对齐各核负压、跑 `y-cruncher BKT` 筛查，以及调用 `AIDA64` 做收尾烤机。
+一个给 **AMD Ryzen 9000（Zen 5）单 CCD** 处理器用的 Curve Optimizer（分核负压）与稳定性测试的自动化工具，用 PowerShell 编写。支持按负载 `VID` 自动对齐各核负压、跑 `y-cruncher BKT` 筛查，以及调用 `AIDA64` 做收尾烤机。
 
-只在 **Ryzen 7 9700X（8 核单 CCD）** 上实机跑过。双 CCD 型号（9900X / 9950X 等）启动时会被直接拒绝；5000 / 7000 系暂未适配，不建议直接拿来跑。
+目前在 **Ryzen 7 9700X（8 核单 CCD）** 上实测，可以完成全自动分核负压、稳定性验证以及自动下探负压寻优，持久化须自行进入BIOS的Curve Optimizer中选择Per Core填入对应数值。
+
+## 已知不足
+1. 双 CCD 型号（9900X / 9950X 等）启动时会被直接拒绝
+2. 5000 / 7000 系暂未适配，不建议直接拿来跑
 
 ---
 
@@ -16,20 +20,20 @@
 
 ### 需要自备的外部工具
 
-仓库里不放任何第三方二进制文件和授权密钥（和 CoreCycler 一样的做法）。使用前请自己去官网下载，解压到 `tools\` 下的对应目录：
+仓库里不存放任何第三方二进制文件和授权密钥。使用前请自己去官网下载，解压到 `tools\` 下的对应目录：
 
 | 工具 | 是否必需 | 下载地址 | 必须出现的文件路径 |
 | :--- | :--- | :--- | :--- |
 | **SMUDebugTool** | 必需 | [GitHub Releases](https://github.com/irusanov/SMUDebugTool/releases) | `tools\SMUDebugTool\ZenStates-Core.dll` |
 | **y-cruncher** | 必需 | [numberworld.org](http://www.numberworld.org/y-cruncher/#Download) | `tools\y-cruncher\y-cruncher.exe` |
-| **AIDA64** | 可选 | [aida64.com/downloads](https://www.aida64.com/downloads) | `tools\AIDA64\aida64.exe` |
+| **AIDA64 Business/Engineer** | 可选 | [aida64.com/downloads](https://www.aida64.com/downloads) | `tools\AIDA64\aida64.exe` |
 
 放文件时注意两点：
 - **不要多套一层压缩包目录**。比如解压完应该直接看到 `tools\y-cruncher\y-cruncher.exe`，而不是 `tools\y-cruncher\y-cruncher v0.8.7\y-cruncher.exe`。
 - `AIDA64` 必须用 **Engineer 或 Business 版**（官网 30 天试用版也能用）；**Extreme 版不支持 `/SST` 命令行自动烤机**。没装 `AIDA64` 不影响打开程序，分核对齐和 `BKT` 都能照常跑，只是到 AIDA64 烤机那一步会自动跳过。
 - `y-cruncher` 已测版本是 `0.8.7 Build 9547`。新版如果改了命令行参数，可能会启动失败。
 
-摆好之后的目录长这样：
+目录结构：
 
 ```text
 Ryzen_CO_AutoTune/
@@ -110,7 +114,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\bin\Ryzen_CO_AutoTune.ps1 
 
 ## 分发说明
 
-- 如果你要 Fork 或二次打包发布，**不要把 `tools\`、`log\`、`profile\` 一起打进压缩包**（尤其是 `AIDA64` 和任何授权文件、`y-cruncher` 个人输出或 `.dmp` 转储）。
+- 如果你要 Fork 或二次打包发布，**请勿将 `tools\`、`log\`、`profile\` 一起打进压缩包**（尤其是 `AIDA64` 和任何授权文件、`y-cruncher` 个人输出或 `.dmp` 转储）。
 - 从 Git 仓库生成干净发布包可以直接用：`git archive --format=zip HEAD -o Ryzen_CO_AutoTune.zip`。
 - `SMUDebugTool` / `ZenStates-Core.dll` 采用 GPL-3.0 协议；`y-cruncher` 和 `AIDA64` 为各自作者/厂商的闭源软件，本仓库均不包含其本体。
 - 本脚本写出的 CO 参数只存在 SMU 里，**重启会恢复 BIOS 设置**，测稳后记得自己抄进 BIOS。
