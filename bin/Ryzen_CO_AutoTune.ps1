@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  Ryzen 9000 (Zen 5) Portable Single-CCD Interactive & CLI CO Auto-Tuner (v1.5.6)
+  Ryzen 9000 (Zen 5) Portable Single-CCD Interactive & CLI CO Auto-Tuner (v1.5.7)
   Architecture mirrors future Rust workspace:
     bin\RyzenCoCore.psm1     -> co-core (pure logic & data contracts, no globals/HW/GUI)
     bin\Ryzen_CO_AutoTune.ps1 -> host layer (storage, SMU adapter, Win32 platform, CLI/menu)
@@ -36,7 +36,7 @@ try {
     [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 } catch {}
 $OutputEncoding = [System.Text.Encoding]::UTF8
-$Host.UI.RawUI.WindowTitle = 'Ryzen 9000 CO 自动调优工具 (v1.5.6)'
+$Host.UI.RawUI.WindowTitle = 'Ryzen 9000 CO 自动调优工具 (v1.5.7)'
 
 # --- Load Pure Domain Core Module ---
 $coreModulePath = Join-Path $PSScriptRoot 'RyzenCoCore.psm1'
@@ -207,8 +207,9 @@ $script:EventLogAvailable    = $false
 $script:IsInteractiveConsole = (-not $NonInteractive) -and [string]::IsNullOrWhiteSpace($StartCO) -and ($TargetFreqMHz -le 0)
 $script:CsvSyncWarned        = $false
 $script:AidaLaunchedByTool   = $false
+$script:AidaAvailable        = $false
 $script:AidaIsAutomationCapable = $false
-$script:AidaProductLabel     = '未知'
+$script:AidaProductLabel     = '未安装（可选）'
 $script:JournalCache         = $null
 $script:JournalIdSet         = $null
 $script:CoreCount            = 0
@@ -1590,6 +1591,14 @@ function Check-AidaUiFailure {
 
 function Run-AidaFinal {
     param([int]$Round, [int]$FmaxMHz, [int[]]$CO, [int]$DurationMin)
+    if (-not (Test-Path -LiteralPath $AidaExe)) {
+        Write-SyncLog 'AIDA64_MISSING: 未检测到 tools\AIDA64\aida64.exe，已跳过 AIDA64 烤机。' ([ConsoleColor]::Yellow)
+        Write-Host '  提示：因授权限制，本工具不内置 AIDA64。' -ForegroundColor DarkGray
+        Write-Host '        如需自动烤机，请前往官网 https://www.aida64.com/downloads 自备' -ForegroundColor DarkGray
+        Write-Host '        AIDA64 Engineer / Business 版（或官方 30 天试用版，Extreme 版不支持 /SST），' -ForegroundColor DarkGray
+        Write-Host '        解压放入 tools\AIDA64\ 后重启本工具即可。' -ForegroundColor DarkGray
+        return 'MISSING'
+    }
     $existingAida = @(Get-Process -Name 'aida64' -ErrorAction SilentlyContinue)
     if ($existingAida.Count -gt 0) {
         if ($script:IsInteractiveConsole) {
@@ -2080,6 +2089,10 @@ function Invoke-AutoTunePipeline {
                 Write-SyncLog 'PIPELINE_ABORTED_BY_USER (保持当前 CO，返回主菜单)' ([ConsoleColor]::Yellow)
                 return 'ABORTED'
             }
+            if ($res -eq 'MISSING') {
+                Write-SyncLog ("已跳过 AIDA64 烤机，当前推荐参数: Fmax=${curFmax}MHz | " + (Format-CO $curCO)) ([ConsoleColor]::Yellow)
+                return 'DONE'
+            }
             if ($res -eq 'PASS') {
                 $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
                 Save-Profile -FileName "stable_${stamp}.json" -FmaxMHz $curFmax -CO $curCO -Note "已通过 AIDA64 三项 ${FMin} 分钟终测"
@@ -2142,6 +2155,10 @@ function Invoke-StabilityVerifyOnly {
             Write-SyncLog 'VERIFY_ABORTED_BY_USER (当前 CO 未改动)' ([ConsoleColor]::Yellow)
             return 'ABORTED'
         }
+        if ($res2 -eq 'MISSING') {
+            Write-SyncLog 'BKT 已通过，因未安装 AIDA64 已跳过烤机步骤（当前负压未改动）。' ([ConsoleColor]::Yellow)
+            return 'SKIPPED_AIDA64'
+        }
         if ($res2 -ne 'PASS') {
             Append-ProfileHistory -FmaxMHz $curFmax -CO $curCO -Status 'FAIL_AIDA64' -Note '仅测当前参数：AIDA64 未通过'
             Write-SyncLog 'AIDA64 烤机未通过（当前负压未改动）。' ([ConsoleColor]::Red)
@@ -2178,14 +2195,20 @@ if (-not (Test-IsAdministrator)) {
 }
 if (-not (Test-Path -LiteralPath $DllPath)) { Write-Host "找不到 tools\SMUDebugTool\ZenStates-Core.dll" -ForegroundColor Red; if ($script:IsInteractiveConsole) { [void](Read-Host '按回车退出') }; exit 1 }
 if (-not (Test-Path -LiteralPath $YcExe))   { Write-Host "找不到 tools\y-cruncher\y-cruncher.exe" -ForegroundColor Red; if ($script:IsInteractiveConsole) { [void](Read-Host '按回车退出') }; exit 1 }
-if (-not (Test-Path -LiteralPath $AidaExe)) { Write-Host "找不到 tools\AIDA64\aida64.exe" -ForegroundColor Red; if ($script:IsInteractiveConsole) { [void](Read-Host '按回车退出') }; exit 1 }
 
-# Inspect AIDA64 edition capability
-try {
-    $vi = (Get-Item -LiteralPath $AidaExe).VersionInfo
-    $script:AidaProductLabel = "$($vi.ProductName) $($vi.FileVersion)".Trim()
-    $script:AidaIsAutomationCapable = ($script:AidaProductLabel -match 'Business|Engineer')
-} catch {}
+# AIDA64 is optional (BYO, mirrors CoreCycler's approach to avoid redistribution issues)
+$script:AidaAvailable = Test-Path -LiteralPath $AidaExe
+if ($script:AidaAvailable) {
+    try {
+        $vi = (Get-Item -LiteralPath $AidaExe).VersionInfo
+        $script:AidaProductLabel = "$($vi.ProductName) $($vi.FileVersion)".Trim()
+        $script:AidaIsAutomationCapable = ($script:AidaProductLabel -match 'Business|Engineer')
+    } catch {
+        $script:AidaProductLabel = '已检测到（版本未知）'
+    }
+} else {
+    $script:AidaProductLabel = '未安装（可选，不影响对齐与 BKT）'
+}
 
 $mutex = $null
 $hasMutex = $false
@@ -2257,10 +2280,16 @@ try {
         $curCO   = Read-AllCO $cpu
         $blInfo  = Get-RecommendedBaseline -TargetFmax $curFmax -TestName 'BKT' -StepVal 2
         $evTip   = if ($script:EventLogAvailable) { '运行中' } else { '未启用(WHEA显示N/A)' }
-        $aidaTip = if ($script:AidaIsAutomationCapable) { $script:AidaProductLabel } else { "$($script:AidaProductLabel) [注意:可能不支持/SST自动烤机]" }
+        $aidaTip = if (-not $script:AidaAvailable) {
+            $script:AidaProductLabel
+        } elseif ($script:AidaIsAutomationCapable) {
+            $script:AidaProductLabel
+        } else {
+            "$($script:AidaProductLabel) [注意:可能不支持/SST自动烤机]"
+        }
         $slotStr = ($script:CoreSlots -join ',')
         Write-Host '================================================================' -ForegroundColor Cyan
-        Write-Host '   Ryzen 9000 (Zen 5) CO 自动调优工具 (v1.5.6 · 单CCD动态适配)' -ForegroundColor Cyan
+        Write-Host '   Ryzen 9000 (Zen 5) CO 自动调优工具 (v1.5.7 · 单CCD动态适配)' -ForegroundColor Cyan
         Write-Host '================================================================' -ForegroundColor Cyan
         Write-Host ("  CPU 型号  : $($cpu.info.cpuName) ($($script:CoreCount) 核, 物理槽位 [$slotStr])")
         Write-Host ("  当前 Fmax : ${curFmax} MHz") -ForegroundColor Yellow
