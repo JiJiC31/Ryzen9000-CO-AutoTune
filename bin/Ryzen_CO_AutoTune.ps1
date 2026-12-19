@@ -37,6 +37,7 @@ $AidaExe        = Join-Path $toolsDir   'AIDA64\aida64.exe'
 $LogPath        = Join-Path $logDir     'autotune.log'
 $HistCsv        = Join-Path $profileDir 'history_profiles.csv'
 $AlignedProfile = Join-Path $profileDir 'aligned_base.json'
+$BestScreenFile = Join-Path $profileDir 'best_screened.json'
 
 foreach ($d in @($profileDir, $logDir, $ycLogDir)) {
     New-Item -ItemType Directory -Path $d -Force | Out-Null
@@ -82,6 +83,103 @@ function Append-ProfileHistory([int]$fmaxMHz, [int[]]$co, [string]$status, [stri
     }
     $row = '{0},{1},{2},{3},{4}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $status, $fmaxMHz, ($co -join ','), ($note -replace ',',';')
     Write-SyncFile -path $HistCsv -content ($row + "`r`n") -append $true
+}
+
+function Get-RelSignature([int[]]$co) {
+    $c0 = $co[0]
+    $diffs = for ($i = 0; $i -lt 8; $i++) { $co[$i] - $c0 }
+    return ($diffs -join ',')
+}
+
+function Get-COSum([int[]]$co) {
+    $s = 0
+    foreach ($v in $co) { $s += $v }
+    return $s
+}
+
+function Get-RecommendedBaseline([int]$targetFmax, [string]$screenTest, [int]$stepVal = 2) {
+    $res = [ordered]@{
+        TargetFmax        = $targetFmax
+        ScreenTest        = $screenTest
+        HasAlignedBase    = $false
+        AlignedCO         = $null
+        AlignedTime       = $null
+        AlignedSig        = $null
+        HasBestPass       = $false
+        BestPassCO        = $null
+        BestPassStatus    = $null
+        BestPassTime      = $null
+        NextDeeperCO      = $null
+        NextAlreadyFailed = $false
+    }
+    if (-not (Test-Path $HistCsv)) { return [pscustomobject]$res }
+
+    try {
+        $rows = @(Import-Csv -Path $HistCsv -ErrorAction Stop | Where-Object { [int]$_.Fmax_MHz -eq $targetFmax })
+    } catch {
+        return [pscustomobject]$res
+    }
+    if ($rows.Count -eq 0) { return [pscustomobject]$res }
+
+    $parseRowCO = {
+        param($r)
+        return [int[]]@([int]$r.C0,[int]$r.C1,[int]$r.C2,[int]$r.C3,[int]$r.C4,[int]$r.C5,[int]$r.C6,[int]$r.C7)
+    }
+
+    # Pick latest ALIGNED_BASE for this exact Fmax
+    $alignedRows = @($rows | Where-Object { $_.Status -eq 'ALIGNED_BASE' })
+    if ($alignedRows.Count -gt 0) {
+        $lastAligned = $alignedRows[-1]
+        $aCO = & $parseRowCO $lastAligned
+        $res.HasAlignedBase = $true
+        $res.AlignedCO      = $aCO
+        $res.AlignedTime    = $lastAligned.Timestamp
+        $res.AlignedSig     = Get-RelSignature $aCO
+    }
+
+    # Match PASS/FINAL_STABLE/FAIL rows with the exact same Fmax AND same per-core offset signature (if aligned exists)
+    $passStatusSet = @("PASS_${screenTest}", 'FINAL_STABLE')
+    $failStatusSet = @("FAIL_${screenTest}", 'FAIL_AIDA64')
+
+    $bestPassRow = $null
+    $bestPassCO  = $null
+    $bestPassSum = [int]::MaxValue
+    $failSums    = @()
+
+    foreach ($r in $rows) {
+        $rco = & $parseRowCO $r
+        if ($res.AlignedSig -and ((Get-RelSignature $rco) -ne $res.AlignedSig)) {
+            continue
+        }
+        $rsum = Get-COSum $rco
+        if ($passStatusSet -contains $r.Status) {
+            if ($rsum -le $bestPassSum) {
+                $bestPassSum = $rsum
+                $bestPassRow = $r
+                $bestPassCO  = $rco
+            }
+        } elseif ($failStatusSet -contains $r.Status) {
+            $failSums += $rsum
+        }
+    }
+
+    if ($null -ne $bestPassRow) {
+        $res.HasBestPass    = $true
+        $res.BestPassCO     = $bestPassCO
+        $res.BestPassStatus = $bestPassRow.Status
+        $res.BestPassTime   = $bestPassRow.Timestamp
+
+        $deeper = for ($i = 0; $i -lt 8; $i++) { [Math]::Max($MinCO, $bestPassCO[$i] - $stepVal) }
+        $deeperSum = Get-COSum $deeper
+        if ($deeperSum -lt $bestPassSum) {
+            $res.NextDeeperCO = [int[]]$deeper
+            if ($failSums -contains $deeperSum) {
+                $res.NextAlreadyFailed = $true
+            }
+        }
+    }
+
+    return [pscustomobject]$res
 }
 
 # --- 2. Prevent System Sleep & Lightweight Memory Load Helper (Zero Disk I/O) ---
@@ -685,6 +783,10 @@ function Invoke-AutoTunePipeline($cpu, [int[]]$initCO, [int]$targetMHz, [string]
             }
 
             Append-ProfileHistory -fmaxMHz $curFmax -co $curCO -status "PASS_${sTest}" -note "Round $round (${sIters} iters)"
+            $blNow = Get-RecommendedBaseline $curFmax $sTest $stepVal
+            if ($blNow.HasBestPass -and (Get-COSum $curCO) -le (Get-COSum $blNow.BestPassCO)) {
+                Save-Profile -fileName 'best_screened.json' -fmaxMHz $curFmax -co $curCO -note "Best PASS_${sTest} (${sIters} iters, sig=$($blNow.AlignedSig))"
+            }
             $wouldBreach = $false
             $nextCO = @()
             for ($i = 0; $i -lt 8; $i++) {
@@ -757,14 +859,20 @@ try {
         Clear-Host
         $curFmax = $cpu.GetFMax()
         $curCO   = Read-AllCO $cpu
-        $hasBase = Test-Path $AlignedProfile
+        $blInfo  = Get-RecommendedBaseline $curFmax 'BKT' 2
         Write-Host '================================================================' -ForegroundColor Cyan
         Write-Host '   Ryzen 9000 (Zen 5) CO 自动调优工具' -ForegroundColor Cyan
         Write-Host '================================================================' -ForegroundColor Cyan
         Write-Host ("  CPU 型号  : $($cpu.info.cpuName) ($($cpu.info.codeName))")
         Write-Host ("  当前 Fmax : ${curFmax} MHz") -ForegroundColor Yellow
         Write-Host ('  当前 CO   : ' + (Format-CO $curCO)) -ForegroundColor Green
-        Write-Host ("  对齐基线  : $(if($hasBase){'已存在 (profile\aligned_base.json)'}else{'未生成（选择[1]时将自动执行对齐）'})") -ForegroundColor DarkGray
+        if ($blInfo.HasBestPass) {
+            Write-Host ('  推荐基线  : ' + (Format-CO $blInfo.BestPassCO) + "  [$($blInfo.BestPassStatus) @ $($blInfo.BestPassTime)]") -ForegroundColor Yellow
+        } elseif ($blInfo.HasAlignedBase) {
+            Write-Host ('  对齐基线  : ' + (Format-CO $blInfo.AlignedCO) + "  [Fmax=${curFmax}MHz 尚无 BKT 通过记录]") -ForegroundColor DarkGray
+        } else {
+            Write-Host ("  推荐基线  : 当前 Fmax=${curFmax}MHz 无匹配基线（选择[1]时将自动执行对齐）") -ForegroundColor DarkGray
+        }
         Write-Host '----------------------------------------------------------------'
         Write-Host '  [1] 一键自动调优     （自动对齐电压 -> BKT 4轮迭代探底 -> AIDA64 三项 30m 终测）' -ForegroundColor White
         Write-Host '  [2] 分核负压对齐电压 （最差核 -20 基准，自动对齐 8 核 VID 并保存基线）'
@@ -784,17 +892,44 @@ try {
                     }
 
                     [int[]]$autoStartCO = $null
-                    if (Test-Path $AlignedProfile) {
-                        $saved = Get-Content $AlignedProfile -Raw | ConvertFrom-Json
-                        Write-Host ("  检测到已有对齐基线 (Fmax=$($saved.fmax_mhz)MHz): $($saved.co_text)") -ForegroundColor Yellow
+                    $bl = Get-RecommendedBaseline $curFmax 'BKT' 2
+                    if ($bl.HasBestPass) {
+                        Write-Host ("  检测到同频 (Fmax=${curFmax}MHz) 同对齐比例下 BKT 已通过的最深安全值:") -ForegroundColor Yellow
+                        Write-Host ('    [安全基线] ' + (Format-CO $bl.BestPassCO) + "  ($($bl.BestPassStatus) @ $($bl.BestPassTime))") -ForegroundColor Green
+                        if ($bl.HasAlignedBase) {
+                            Write-Host ('    [初始对齐] ' + (Format-CO $bl.AlignedCO) + "  (ALIGNED_BASE @ $($bl.AlignedTime))") -ForegroundColor DarkGray
+                        }
+                        if ($null -ne $bl.NextDeeperCO) {
+                            if ($bl.NextAlreadyFailed) {
+                                Write-Host ('    [提示] 再深一档 ' + (Format-CO $bl.NextDeeperCO) + ' 历史记录已失败，建议回车从安全基线起步。') -ForegroundColor DarkYellow
+                                $opt = (Read-Host '  回车=沿用安全基线 | B=回初始对齐值 | R=重新电压对齐').Trim().ToUpper()
+                            } else {
+                                Write-Host ('    [再深一档] ' + (Format-CO $bl.NextDeeperCO)) -ForegroundColor DarkCyan
+                                $opt = (Read-Host '  回车=沿用安全基线 | N=直接从再深一档(-2)开跑 | B=回初始对齐值 | R=重新电压对齐').Trim().ToUpper()
+                            }
+                        } else {
+                            $opt = (Read-Host '  回车=沿用安全基线 | B=回初始对齐值 | R=重新电压对齐').Trim().ToUpper()
+                        }
+
+                        if ($opt -eq 'R') {
+                            [int[]]$autoStartCO = Invoke-AutoVidAlign $cpu -20 -35
+                        } elseif ($opt -eq 'B' -and $bl.HasAlignedBase) {
+                            [int[]]$autoStartCO = [int[]]$bl.AlignedCO
+                        } elseif ($opt -eq 'N' -and $null -ne $bl.NextDeeperCO -and -not $bl.NextAlreadyFailed) {
+                            [int[]]$autoStartCO = [int[]]$bl.NextDeeperCO
+                        } else {
+                            [int[]]$autoStartCO = [int[]]$bl.BestPassCO
+                        }
+                    } elseif ($bl.HasAlignedBase) {
+                        Write-Host ("  检测到同频 (Fmax=${curFmax}MHz) 初始对齐基线: " + (Format-CO $bl.AlignedCO)) -ForegroundColor Yellow
                         $realign = (Read-Host '  直接回车沿用该基线开跑，输入 R 重新执行分核电压对齐').Trim().ToUpper()
                         if ($realign -eq 'R') {
                             [int[]]$autoStartCO = Invoke-AutoVidAlign $cpu -20 -35
                         } else {
-                            [int[]]$autoStartCO = [int[]]$saved.co
+                            [int[]]$autoStartCO = [int[]]$bl.AlignedCO
                         }
                     } else {
-                        Write-Host '  未检测到对齐基线，将先自动执行「分核负压对齐电压（最差核 -20 基准）」...' -ForegroundColor Cyan
+                        Write-Host "  当前 Fmax=${curFmax}MHz 无匹配基线，将先自动执行「分核负压对齐电压（最差核 -20 基准）」..." -ForegroundColor Cyan
                         [int[]]$autoStartCO = Invoke-AutoVidAlign $cpu -20 -35
                     }
 
