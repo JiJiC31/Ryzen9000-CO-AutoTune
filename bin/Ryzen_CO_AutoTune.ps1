@@ -203,7 +203,10 @@ function Write-AtomicSyncFile([string]$path, [string]$content, [bool]$withBom = 
                 $fs.Dispose()
             }
             if (Test-Path $path) {
-                [System.IO.File]::Replace($tmpPath, $path, $null)
+                $swapBk = "$path.swapbak"
+                if (Test-Path $swapBk) { Remove-Item $swapBk -Force -ErrorAction SilentlyContinue }
+                [System.IO.File]::Replace($tmpPath, $path, $swapBk)
+                Remove-Item $swapBk -Force -ErrorAction SilentlyContinue
             } else {
                 [System.IO.File]::Move($tmpPath, $path)
             }
