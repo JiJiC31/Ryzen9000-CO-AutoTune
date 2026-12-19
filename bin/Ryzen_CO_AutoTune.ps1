@@ -255,6 +255,49 @@ function Get-CompletedIterCount([string]$text, [string]$testName) {
     return $count
 }
 
+# --- Interactive Abort Guard (Intercepts Ctrl+C / Q cleanly; N/n resumes, Y/y aborts to menu) ---
+function Set-CtrlCIntercept([bool]$enable) {
+    if ($script:IsInteractiveConsole) {
+        try { [Console]::TreatControlCAsInput = $enable } catch {}
+    }
+}
+
+function Clear-PendingKeys {
+    if (-not $script:IsInteractiveConsole) { return }
+    try {
+        while ([Console]::KeyAvailable) { [void][Console]::ReadKey($true) }
+    } catch {}
+}
+
+function Test-UserAbortRequested([string]$stageLabel) {
+    if (-not $script:IsInteractiveConsole) { return $false }
+    try {
+        while ([Console]::KeyAvailable) {
+            $k = [Console]::ReadKey($true)
+            $isCtrlC = ($k.Key -eq [ConsoleKey]::C) -and (($k.Modifiers -band [ConsoleModifiers]::Control) -ne 0)
+            $isQ     = ($k.Key -eq [ConsoleKey]::Q) -and (($k.Modifiers -band ([ConsoleModifiers]::Control -bor [ConsoleModifiers]::Alt)) -eq 0)
+            if ($isCtrlC -or $isQ) {
+                Clear-PendingKeys
+                Write-Host ''
+                Write-Host "  [中断确认] 检测到中止请求，是否停止当前「$stageLabel」并返回主菜单？(Y/N): " -NoNewline -ForegroundColor Yellow
+                while ($true) {
+                    $ans = [Console]::ReadKey($true)
+                    $ch = [char]::ToUpperInvariant($ans.KeyChar)
+                    if ($ch -eq 'Y') {
+                        Write-Host 'Y' -ForegroundColor Red
+                        return $true
+                    } elseif ($ch -eq 'N') {
+                        Write-Host 'N（继续测试）' -ForegroundColor Green
+                        Clear-PendingKeys
+                        return $false
+                    }
+                }
+            }
+        }
+    } catch {}
+    return $false
+}
+
 # --- 4. Automatic Per-Core VID Voltage Alignment (Worst Core = -20 Baseline) ---
 function Invoke-AutoVidAlign($cpu, [int]$baseWorstCO = -20, [int]$parkCO = -35) {
     $curFmax = $cpu.GetFMax()
@@ -377,12 +420,26 @@ function Run-YcScreen([int]$round, [int[]]$co, [string]$testName, [int]$targetIt
     $lastChange = Get-Date
     $killReason = $null
     $reachedTarget = $false
+    $userAborted = $false
     $tick = 0
 
+    Set-CtrlCIntercept $true
+    Clear-PendingKeys
     try {
         while (-not $proc.HasExited) {
-            Start-Sleep -Seconds 5
+            Start-Sleep -Seconds 2
             $tick++
+            $promptBefore = Get-Date
+            if (Test-UserAbortRequested "试错 $testName") {
+                $userAborted = $true
+                $killReason = 'USER_ABORTED'
+                & taskkill.exe /F /T /PID $proc.Id 2>&1 | Out-Null
+                break
+            }
+            $promptElapsed = ((Get-Date) - $promptBefore).TotalSeconds
+            if ($promptElapsed -gt 1) {
+                $lastChange = $lastChange.AddSeconds($promptElapsed)
+            }
             $now = Get-Date
             $elapsed = [int]($now - $start).TotalSeconds
             $liveTxt = ''
@@ -404,9 +461,9 @@ function Run-YcScreen([int]$round, [int[]]$co, [string]$testName, [int]$targetIt
                 break
             }
 
-            if ($tick % 2 -eq 0 -or $iterDone -ge $targetIters) {
+            if ($tick % 5 -eq 0 -or $iterDone -ge $targetIters) {
                 $wheaLive = Get-WheaCount $start
-                Write-Host ("`r  [试错 $testName] 耗时 $(Format-TimeSpanSec $elapsed) | 完整迭代: $iterDone/$targetIters | 心跳间隔: ${stale}s/${heartbeatSec}s | WHEA: $wheaLive   ") -NoNewline -ForegroundColor DarkGray
+                Write-Host ("`r  [试错 $testName] 耗时 $(Format-TimeSpanSec $elapsed) | 完整迭代: $iterDone/$targetIters | 心跳间隔: ${stale}s/${heartbeatSec}s | WHEA: $wheaLive | 按 Ctrl+C/Q 可中止   ") -NoNewline -ForegroundColor DarkGray
                 if ($wheaLive -gt 0) {
                     $killReason = "WHEA_LIVE (count=$wheaLive at t=${elapsed}s)"
                     & taskkill.exe /F /T /PID $proc.Id 2>&1 | Out-Null
@@ -431,6 +488,7 @@ function Run-YcScreen([int]$round, [int[]]$co, [string]$testName, [int]$targetIt
             }
         }
     } finally {
+        Set-CtrlCIntercept $false
         if ($proc -and -not $proc.HasExited) {
             & taskkill.exe /F /T /PID $proc.Id 2>&1 | Out-Null
         }
@@ -439,6 +497,10 @@ function Run-YcScreen([int]$round, [int[]]$co, [string]$testName, [int]$targetIt
 
     Start-Sleep -Milliseconds 500
     $elapsed = [int]((Get-Date) - $start).TotalSeconds
+    if ($userAborted) {
+        Write-SyncLog ("PHASE1_ABORTED Round=$round Test=$testName Elapsed=${elapsed}s (用户主动中止，未改动 CO) | " + (Format-CO $co)) ([ConsoleColor]::Yellow)
+        return 'ABORTED'
+    }
     $whea = Get-WheaCount $start
     $txt = if (Test-Path $outFile) { Get-Content $outFile -Raw -ErrorAction SilentlyContinue } else { '' }
     $errLines = @($txt -split "`r?`n" | Where-Object { $_ -match 'Exception|Error\(s\)|Failed|Coefficient|mismatch' } | Select-Object -First 4)
@@ -449,11 +511,11 @@ function Run-YcScreen([int]$round, [int[]]$co, [string]$testName, [int]$targetIt
     $passed = ($reachedTarget -or $completedIters -ge $targetIters) -and (-not $killReason) -and ($errLines.Count -eq 0) -and ($whea -eq 0)
     if ($passed) {
         Write-SyncLog ("PHASE1_PASS Round=$round Elapsed=${elapsed}s Iters=$completedIters/$targetIters WHEA=0 | Speed=[$speedNote] (info only) | " + (Format-CO $co)) ([ConsoleColor]::Green)
-        return $true
+        return 'PASS'
     } else {
         $detail = if ($killReason -and $killReason -ne 'YC_ERROR_DETECTED') { $killReason } elseif ($errLines.Count -gt 0) { $errLines -join ' | ' } elseif ($whea -gt 0) { "WHEA=$whea" } else { "ExitedEarly(${elapsed}s,Iters=$completedIters/$targetIters)" }
         Write-SyncLog ("PHASE1_FAIL Round=$round Elapsed=${elapsed}s Iters=$completedIters/$targetIters WHEA=$whea | Reason=$detail | Speed=[$speedNote] | " + (Format-CO $co)) ([ConsoleColor]::Red)
-        return $false
+        return 'FAIL'
     }
 }
 
@@ -492,56 +554,74 @@ function Run-AidaFinal([int]$round, [int[]]$co, [int]$durationMin) {
     Start-Sleep -Seconds 15
     $lowLoadStreak = 0
     $failReason = $null
+    $userAborted = $false
     $tick = 0
 
-    while ($true) {
-        $elapsed = [int]((Get-Date) - $start).TotalSeconds
-        if ($elapsed -ge $durationSec) { break }
+    Set-CtrlCIntercept $true
+    Clear-PendingKeys
+    try {
+        while ($true) {
+            $elapsed = [int]((Get-Date) - $start).TotalSeconds
+            if ($elapsed -ge $durationSec) { break }
 
-        if ($proc.HasExited) {
-            $failReason = "AIDA64_EXITED_EARLY (at t=${elapsed}s, Exit=$($proc.ExitCode))"
-            break
-        }
-
-        $whea = Get-WheaCount $start
-        if ($whea -gt 0) {
-            $failReason = "WHEA_DETECTED (count=$whea at t=${elapsed}s)"
-            break
-        }
-
-        $cpuLoad = 100.0
-        try {
-            $cpuLoad = (Get-Counter '\Processor(_Total)\% Processor Time' -ErrorAction Stop).CounterSamples[0].CookedValue
-        } catch {}
-
-        $tick++
-        if ($tick % 2 -eq 0) {
-            Write-Host ("`r  [终测 AIDA64三项] 进度 $(Format-TimeSpanSec $elapsed)/$(Format-TimeSpanSec $durationSec) | CPU占用: {0:N1}% | WHEA: $whea   " -f $cpuLoad) -NoNewline -ForegroundColor DarkGray
-        }
-
-        if ($cpuLoad -lt 30.0 -and $elapsed -lt ($durationSec - 20)) {
-            $lowLoadStreak++
-            if ($lowLoadStreak -ge 3) {
-                $failReason = ("AIDA64_STRESS_STOPPED (CPU load dropped to {0:N1}% for 15s at t={1}s - Hardware Failure)" -f $cpuLoad, $elapsed)
+            if (Test-UserAbortRequested 'AIDA64 三项终测') {
+                $userAborted = $true
                 break
             }
-        } else {
-            $lowLoadStreak = 0
-        }
 
-        if ($tick % 3 -eq 0) {
-            $uiErr = Check-AidaUiFailure $proc.Id
-            if ($uiErr) {
-                $failReason = "AIDA64_UI_FAILURE ($uiErr at t=${elapsed}s)"
+            if ($proc.HasExited) {
+                $failReason = "AIDA64_EXITED_EARLY (at t=${elapsed}s, Exit=$($proc.ExitCode))"
                 break
             }
-        }
 
-        Start-Sleep -Seconds 5
+            $whea = Get-WheaCount $start
+            if ($whea -gt 0) {
+                $failReason = "WHEA_DETECTED (count=$whea at t=${elapsed}s)"
+                break
+            }
+
+            $cpuLoad = 100.0
+            try {
+                $cpuLoad = (Get-Counter '\Processor(_Total)\% Processor Time' -ErrorAction Stop).CounterSamples[0].CookedValue
+            } catch {}
+
+            $tick++
+            if ($tick % 5 -eq 0) {
+                Write-Host ("`r  [终测 AIDA64三项] 进度 $(Format-TimeSpanSec $elapsed)/$(Format-TimeSpanSec $durationSec) | CPU占用: {0:N1}% | WHEA: $whea | 按 Ctrl+C/Q 可中止   " -f $cpuLoad) -NoNewline -ForegroundColor DarkGray
+            }
+
+            if ($cpuLoad -lt 30.0 -and $elapsed -lt ($durationSec - 20)) {
+                $lowLoadStreak++
+                if ($lowLoadStreak -ge 7) {
+                    $failReason = ("AIDA64_STRESS_STOPPED (CPU load dropped to {0:N1}% for 15s at t={1}s - Hardware Failure)" -f $cpuLoad, $elapsed)
+                    break
+                }
+            } else {
+                $lowLoadStreak = 0
+            }
+
+            if ($tick % 7 -eq 0) {
+                $uiErr = Check-AidaUiFailure $proc.Id
+                if ($uiErr) {
+                    $failReason = "AIDA64_UI_FAILURE ($uiErr at t=${elapsed}s)"
+                    break
+                }
+            }
+
+            Start-Sleep -Seconds 2
+        }
+    } finally {
+        Set-CtrlCIntercept $false
     }
     Write-Host ''
 
     $finalElapsed = [int]((Get-Date) - $start).TotalSeconds
+    if ($userAborted) {
+        Stop-Process -Name 'aida64' -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 1
+        Write-SyncLog ("PHASE2_FINAL_ABORTED Round=$round Elapsed=${finalElapsed}s (用户主动中止，未改动 CO) | " + (Format-CO $co)) ([ConsoleColor]::Yellow)
+        return 'ABORTED'
+    }
     $finalWhea = Get-WheaCount $start
     if (-not $failReason -and $finalWhea -gt 0) { $failReason = "WHEA_DETECTED (count=$finalWhea)" }
     if (-not $failReason) {
@@ -554,10 +634,10 @@ function Run-AidaFinal([int]$round, [int[]]$co, [int]$durationMin) {
 
     if (-not $failReason) {
         Write-SyncLog ("PHASE2_FINAL_PASS Round=$round Elapsed=${finalElapsed}s WHEA=0 | " + (Format-CO $co)) ([ConsoleColor]::Green)
-        return $true
+        return 'PASS'
     } else {
         Write-SyncLog ("PHASE2_FINAL_FAIL Round=$round Elapsed=${finalElapsed}s WHEA=$finalWhea | Reason=$failReason | " + (Format-CO $co)) ([ConsoleColor]::Red)
-        return $false
+        return 'FAIL'
     }
 }
 
@@ -591,8 +671,12 @@ function Invoke-AutoTunePipeline($cpu, [int[]]$initCO, [int]$targetMHz, [string]
         $round = 0
         while ($true) {
             $round++
-            $ok = Run-YcScreen -round $round -co $curCO -testName $sTest -targetIters $sIters -heartbeatSec $HeartbeatSec
-            if (-not $ok) {
+            $res = Run-YcScreen -round $round -co $curCO -testName $sTest -targetIters $sIters -heartbeatSec $HeartbeatSec
+            if ($res -eq 'ABORTED') {
+                Write-SyncLog 'PIPELINE_ABORTED_BY_USER (保持当前 CO，返回主菜单)' ([ConsoleColor]::Yellow)
+                return
+            }
+            if ($res -ne 'PASS') {
                 Append-ProfileHistory -fmaxMHz $curFmax -co $curCO -status "FAIL_${sTest}" -note "Round $round"
                 $nextCO = for ($i = 0; $i -lt 8; $i++) { [Math]::Min($MaxCO, $curCO[$i] + $stepVal) }
                 Write-SyncLog ("Screen failed -> Backing off +$stepVal and entering Phase 2 (AIDA64 ${fMin}m Final Test)") ([ConsoleColor]::Yellow)
@@ -618,8 +702,12 @@ function Invoke-AutoTunePipeline($cpu, [int[]]$initCO, [int]$targetMHz, [string]
         $finalRound = 0
         while ($true) {
             $finalRound++
-            $ok = Run-AidaFinal -round $finalRound -co $curCO -durationMin $fMin
-            if ($ok) {
+            $res = Run-AidaFinal -round $finalRound -co $curCO -durationMin $fMin
+            if ($res -eq 'ABORTED') {
+                Write-SyncLog 'PIPELINE_ABORTED_BY_USER (保持当前 CO，返回主菜单)' ([ConsoleColor]::Yellow)
+                return
+            }
+            if ($res -eq 'PASS') {
                 $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
                 Save-Profile -fileName "stable_${stamp}.json" -fmaxMHz $curFmax -co $curCO -note "PASSED AIDA64 ${fMin}m"
                 Append-ProfileHistory -fmaxMHz $curFmax -co $curCO -status 'FINAL_STABLE' -note "PASSED AIDA64 ${fMin}m"
@@ -654,6 +742,7 @@ if (-not (Test-Path $AidaExe)) { Write-Host "找不到 tools\AIDA64\aida64.exe" 
 Unblock-File -Path $DllPath -ErrorAction SilentlyContinue
 [System.Reflection.Assembly]::LoadFrom($DllPath) | Out-Null
 $cpu = [ZenStates.Core.Cpu]::new($null)
+$script:IsInteractiveConsole = (-not $NonInteractive) -and [string]::IsNullOrWhiteSpace($StartCO) -and ($TargetFreqMHz -le 0)
 
 try {
     if ($NonInteractive -or (-not [string]::IsNullOrWhiteSpace($StartCO)) -or ($TargetFreqMHz -gt 0)) {
@@ -811,6 +900,7 @@ try {
         if ($choice -eq '0') { break }
     }
 } finally {
+    Set-CtrlCIntercept $false
     [SteadyMemLoader]::Stop()
     Stop-Process -Name 'aida64' -Force -ErrorAction SilentlyContinue
     [void][PowerKeepAwake]::SetThreadExecutionState([PowerKeepAwake]::ES_CONTINUOUS)

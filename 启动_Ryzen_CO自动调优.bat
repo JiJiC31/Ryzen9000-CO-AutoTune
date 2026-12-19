@@ -1,9 +1,6 @@
 @echo off
 chcp 65001 >nul
-:: 自动申请管理员权限并按相对路径启动 bin\Ryzen_CO_AutoTune.ps1
-net session >nul 2>&1
-if %errorlevel% neq 0 (
-    powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
-    exit /b
-)
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0bin\Ryzen_CO_AutoTune.ps1"
+:: 直接启动独立管理员 PowerShell 窗口并立即退出 cmd，避免触发系统“终止批处理操作吗(Y/N)?”
+set "TARGET_PS1=%~dp0bin\Ryzen_CO_AutoTune.ps1"
+powershell -NoProfile -Command "$p=$env:TARGET_PS1; $arg='-NoProfile -ExecutionPolicy Bypass -File \"' + $p + '\"'; $isAdmin=([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator); if($isAdmin){Start-Process -FilePath 'powershell.exe' -ArgumentList $arg}else{Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList $arg}"
+exit /b
