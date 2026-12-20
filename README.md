@@ -1,8 +1,12 @@
 # Ryzen 9000 CO AutoTune
 
-一个给 **AMD Ryzen 9000（Zen 5）单 CCD** 处理器用的 Curve Optimizer（分核负压）小工具，用 PowerShell 写成。支持按负载 `VID` 自动对齐各核负压、用 `y-cruncher Pi` 自动分档快筛，再跑 **`BKT + VT3 + N63 + FFTv4` 4 项组合**做收尾稳定性测试。
+一个给 **AMD Ryzen 9000（Zen 5）单 CCD** 处理器用的 Curve Optimizer（分核负压）与稳定性测试的自动化工具，用 PowerShell 编写。支持按负载 `VID` 自动对齐各核负压、用 `y-cruncher Pi` 自动分档快筛，再跑 **`BKT + VT3 + N63 + FFTv4` 4 项组合**做收尾稳定性测试。
 
-只在 **Ryzen 7 9700X（8 核单 CCD）** 上实机跑过。双 CCD 型号（9900X / 9950X 等）启动时会被直接拒绝；5000 / 7000 系暂未适配，不建议直接拿来跑。
+目前在 **Ryzen 7 9700X（8 核单 CCD）** 上实测，可以完成全自动分核负压、稳定性验证以及自动下探负压寻优，持久化须自行进入 BIOS 的 Curve Optimizer 中选择 Per Core 填入对应数值。
+
+## 已知不足
+1. 双 CCD 型号（9900X / 9950X 等）启动时会被直接拒绝
+2. 5000 / 7000 系暂未适配，不建议直接拿来跑
 
 ---
 
@@ -28,7 +32,7 @@
 - `y-cruncher` 已测版本是 `0.8.7 Build 9547`。新版如果改了命令行参数，可能会启动失败。
 - `tools\SMUDebugTool\` 里其余配套 `.dll`（比如 `Newtonsoft.Json.dll` 等）保持原样一起放进去，别只单独拷一个 `ZenStates-Core.dll`。
 
-摆好之后的目录长这样：
+目录结构：
 
 ```text
 Ryzen_CO_AutoTune/
@@ -107,7 +111,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\bin\Ryzen_CO_AutoTune.ps1 
 
 ## 分发说明
 
-- 如果你要 Fork 或二次打包发布，**不要把 `tools\`、`log\`、`profile\` 一起打进压缩包**。
+- 如果你要 Fork 或二次打包发布，**请勿将 `tools\`、`log\`、`profile\` 一起打进压缩包**。
 - 从 Git 仓库生成干净发布包可以直接用：`git archive --format=zip HEAD -o Ryzen_CO_AutoTune.zip`。
 - `SMUDebugTool` / `ZenStates-Core.dll` 采用 GPL-3.0 协议；`y-cruncher` 为闭源免费软件，本仓库均不包含其本体。
 - 本脚本写出的 CO 参数只存在 SMU 里，**重启会恢复 BIOS 设置**，测稳后记得自己抄进 BIOS。
