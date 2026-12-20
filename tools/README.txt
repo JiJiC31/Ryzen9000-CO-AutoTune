@@ -6,7 +6,5 @@
 2. tools\y-cruncher\y-cruncher.exe         （必需，已测 0.8.7 Build 9547）
    来源: http://www.numberworld.org/y-cruncher/#Download
 
-3. tools\AIDA64\aida64.exe                 （可选，需 Engineer / Business 版或官方试用版；Extreme 版不支持 /SST）
-   来源: https://www.aida64.com/downloads
-
-注意：本目录下除本文件外均已被 .gitignore 忽略，二次分享时请勿打包上传工具本体或任何密钥文件。
+注意：v1.6 起已移除 AIDA64 依赖，不再需要放置 AIDA64。
+本目录下除本文件外均已被 .gitignore 忽略，二次分享时请勿打包上传工具本体或任何密钥文件。

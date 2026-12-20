@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  Ryzen_CO_AutoTune Core Pure Module (v1.5)
+  Ryzen_CO_AutoTune Core Pure Module (v1.6)
   Zero hardware/SMU/Win32/GUI dependencies. Designed for direct Pester/unit testing
   and 1:1 mapping to a future Rust `co-core` crate.
 #>
@@ -10,7 +10,7 @@ Set-StrictMode -Off
 $script:CoreSchemaVersion = 1
 $script:StructuralMinCO   = -100
 $script:StructuralMaxCO   = 100
-$script:ValidScreenTests  = @('BKT', 'VT3', 'BBP', 'N63', 'SFTv4')
+$script:ValidScreenTests  = @('Pi', 'BKT', 'VT3', 'BBP', 'N63', 'SFTv4', 'FFTv4')
 $script:InvariantCulture  = [System.Globalization.CultureInfo]::InvariantCulture
 
 function Get-CoreSchemaVersion {
@@ -25,10 +25,32 @@ function Resolve-CanonicalScreenTest {
     param([string]$InputName)
     if ([string]::IsNullOrWhiteSpace($InputName)) { return $null }
     $trimmed = $InputName.Trim()
+    if ([string]::Equals($trimmed, 'FFT', [System.StringComparison]::OrdinalIgnoreCase)) { return 'FFTv4' }
+    if ([string]::Equals($trimmed, 'NTT63', [System.StringComparison]::OrdinalIgnoreCase)) { return 'N63' }
+    if ([string]::Equals($trimmed, 'VSTv3', [System.StringComparison]::OrdinalIgnoreCase)) { return 'VT3' }
     foreach ($t in $script:ValidScreenTests) {
         if ([string]::Equals($t, $trimmed, [System.StringComparison]::OrdinalIgnoreCase)) {
             return $t
         }
+    }
+    return $null
+}
+
+<#
+.SYNOPSIS
+  Picks the largest y-cruncher Pi benchmark size that fits comfortably in free physical RAM.
+  Returns $null when free RAM is too low for even Pi 1B (caller can fall back to stress BKT).
+#>
+function Resolve-PiBenchTier {
+    param([double]$FreeRamGiB)
+    if ($FreeRamGiB -ge 23.8) {
+        return [pscustomobject]@{ SizeArg = '5b'; Label = 'Pi 5B'; ApproxGiB = 22.3; TimeoutSec = 420 }
+    }
+    if ($FreeRamGiB -ge 13.3) {
+        return [pscustomobject]@{ SizeArg = '2.5b'; Label = 'Pi 2.5B'; ApproxGiB = 11.8; TimeoutSec = 240 }
+    }
+    if ($FreeRamGiB -ge 6.0) {
+        return [pscustomobject]@{ SizeArg = '1b'; Label = 'Pi 1B'; ApproxGiB = 4.72; TimeoutSec = 150 }
     }
     return $null
 }
@@ -267,14 +289,19 @@ function Get-CompletedIterCount {
     if ([string]::IsNullOrEmpty($Text) -or [string]::IsNullOrEmpty($TestName)) { return 0 }
     $count = 0
     $curIter = -1
-    $escaped = [regex]::Escape($TestName)
-    $passPattern = "^\s*Running\s+${escaped}:\s+Passed\b"
+    $passPattern = if ($TestName -eq 'COMBO' -or $TestName -match '\s') {
+        '^\s*Running\s+[A-Za-z0-9]+:\s+Passed\b'
+    } else {
+        $escaped = [regex]::Escape($TestName)
+        "^\s*Running\s+${escaped}:\s+Passed\b"
+    }
     foreach ($line in ($Text -split "`r?`n")) {
         if ($line -match '^\s*Iteration:\s*(\d+)\b') {
             $curIter = [int]$Matches[1]
         } elseif ($curIter -ge 1 -and $line -match $passPattern) {
             $count++
-            $curIter = -1
+            # Keep $curIter only when counting multi-component rotation inside a single Iteration block
+            if ($TestName -ne 'COMBO' -and $TestName -notmatch '\s') { $curIter = -1 }
         }
     }
     return $count
@@ -293,7 +320,7 @@ function Find-YcStressErrors {
     $errs = New-Object System.Collections.Generic.List[string]
     foreach ($ln in $lines) {
         if (-not $started) {
-            if ($ln -match 'Start Stress-Testing!|Allocating Memory\.\.\.|^\s*Iteration:\s*\d+') {
+            if ($ln -match 'Start Stress-Testing!|Allocating Memory\.\.\.|^\s*Iteration:\s*\d+|Begin Computation:|Working Memory\.\.\.') {
                 $started = $true
             }
             continue
@@ -547,9 +574,11 @@ function Format-StatusCn {
     switch -Regex ($Status) {
         '^ALIGNED_BASE$'        { return '初始对齐基线' }
         '^FINAL_STABLE$'        { return '终测已通过' }
+        '^FAIL_FINAL_FREEZE$'   { return '终测硬冻屏' }
         '^FAIL_AIDA64_FREEZE$'  { return '终测硬冻屏' }
         '^FAIL_(.+)_FREEZE$'    { return ($Matches[1] + ' 硬冻屏') }
         '^PASS_(.+)$'           { return ($Matches[1] + ' 初筛通过') }
+        '^FAIL_FINAL$'          { return '终测未通过' }
         '^FAIL_AIDA64$'         { return '终测未通过' }
         '^FAIL_(.+)$'           { return ($Matches[1] + ' 初筛未通过') }
         default                 { return $Status }
@@ -589,6 +618,7 @@ Export-ModuleMember -Function @(
     'Get-CoreSchemaVersion',
     'Get-ValidScreenTests',
     'Resolve-CanonicalScreenTest',
+    'Resolve-PiBenchTier',
     'Resolve-SingleCcdTopology',
     'Sanitize-CsvText',
     'Test-StrictIntValue',
